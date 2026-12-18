@@ -1035,12 +1035,12 @@ def front_matter(text: str) -> dict[str, str]:
 
 def skill_dirs(cwd: Path, project: bool = True) -> list[Path]:
     """Where skills are looked for: the person's own, then (in a folder they trust) the repository's and cwd's."""
-    dirs = [auth.home() / "skills"]
+    dirs = [Path.home() / ".agents" / "skills", auth.home() / "skills"]
     if project:
         cwd = cwd.resolve()
-        for base in dict.fromkeys([git_root(cwd) or cwd, cwd]):
+        for base in (git_root(cwd) or cwd, cwd):
             dirs += [base / ".agents" / "skills", base / ".freehand" / "skills"]
-    return dirs
+    return list(dict.fromkeys(dirs))
 
 
 def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:

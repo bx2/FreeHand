@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import io
+from pathlib import Path
+
 from rich.console import Console
 
 from freehand import hooks, session, ui, usercommands
@@ -31,6 +33,25 @@ def test_commands_come_from_files_skills_and_freehand_and_expand_with_their_argu
     assert usercommands.expand(project, "/init", project=False).startswith("Look through this repository")
     assert "Do not change any file." in usercommands.expand(project, "/review", project=False)
     assert usercommands.expand(project, "/nothing here", project=False) is None
+
+
+def test_shared_skills_yield_to_freehand_and_trusted_project_skills(tmp_path, isolated_home):
+    project = tmp_path / "project"
+    shared = Path.home() / ".agents" / "skills" / "deploy" / "SKILL.md"
+    personal = isolated_home / "skills" / "deploy" / "SKILL.md"
+    local = project / ".agents" / "skills" / "deploy" / "SKILL.md"
+    for path in (shared, local):
+        path.parent.mkdir(parents=True)
+        path.write_text("---\nname: deploy\ndescription: Deploy the app\n---\nsteps")
+
+    assert [s["path"] for s in session.skills(project, project=False)] == [str(shared)]
+    assert str(shared) in usercommands.expand(project, "/deploy", project=False)
+    assert str(shared) in session.context_block(project, project=False)
+    personal.parent.mkdir(parents=True)
+    personal.write_text("---\nname: deploy\ndisable-model-invocation: true\n---\nsteps")
+    assert [s["path"] for s in session.skills(project, project=False)] == [str(personal)]
+    assert "<skills>" not in session.context_block(project, project=False)
+    assert [s["path"] for s in session.skills(project)] == [str(local)]
 
 
 def test_run_headless_uses_session_workdir_for_hooks_renderer_and_commands(tmp_path, isolated_home, monkeypatch):
