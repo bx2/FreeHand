@@ -56,6 +56,7 @@ COMMAND_GROUPS = [
         "/copy": "copy the model's last reply (/copy 2: the one before it; /copy code: a code block in it)",
         "/fork": "copy this conversation into a new session and go on there (also /branch)",
         "/context": "open the model's editable transcript in $EDITOR",
+        "/compact": "summarize older messages now and keep recent context (uses model tokens)",
         "/thinking": "show the model's reasoning summaries (full) or leave them out",
         "/export": "save this session as a web page (or Markdown: /export notes.md)",
     }),
@@ -203,9 +204,11 @@ def status_text(agent: Agent) -> str:
             f"session in {kfmt(m['input_tokens'])}{cached} out {kfmt(m['output_tokens'])}{cost}")
 
 
-def context_share(agent: Agent) -> float | None:
-    """The share of the context window the last request used, or None before the first one."""
-    window, used = agent.cfg.get("context_window"), agent.meta.get("last_context_tokens") or 0
+def context_share(agent: Agent, used: int | None = None) -> float | None:
+    """The share of the context window used by the last request or an estimate after an edit."""
+    window = agent.cfg.get("context_window")
+    if used is None:
+        used = agent.meta.get("last_context_tokens") or 0
     return min(1.0, used / window) if window and used else None
 
 
@@ -660,6 +663,8 @@ class Renderer:
             return f"Retrying in {left}s · {self.retrying}" if left > 0 else f"Retrying now · {self.retrying}"
         if self.phase == "thinking" and not self.heard and time.time() - self.phase_t0 > WAIT_NOTE_S:
             return f"Waiting for {self.server} to answer"
+        if self.phase == "compacting":
+            return "Compacting context"
         return self.title or {"writing": "Writing"}.get(self.phase or "", "Thinking")
 
     def live_tail(self, limit: int) -> list[str]:
@@ -891,8 +896,11 @@ class Renderer:
         elif kind == "tool_end":
             self.tool_end(data["name"], data["args"], str(data["result"]))
         elif kind == "compaction_start":
+            self.call_state = None  # The summary streams nothing; a retry must not roll back the preceding reply.
+            self.phase, self.retrying = "compacting", None
             self.spinner.start("compacting context")
         elif kind in ("compaction", "compaction_failed"):
+            self.phase, self.retrying = None, None
             self.notice(compaction_note(data), "warn" if data.get("error") else "dim")
             self.spinner.start("thinking")
         elif kind == "transcript_edit":
@@ -1352,6 +1360,10 @@ class Interactive:
             with self.queue_lock:
                 if self.queued:
                     self.queued.pop(0)
+        if kind == "compaction":
+            share = context_share(self.agent, data["estimated_tokens_after"])
+            if share is not None:
+                self.context_estimate = (share, self.agent.meta["last_context_tokens"])
         if kind == "model_call":
             self._said, self._said_at = "", len(self.agent.items)
         elif kind == "stream" and data.get("event") == "response.output_text.delta":
@@ -1834,7 +1846,7 @@ class Interactive:
         self.renderer.user(stripped, labels)
         for note in problems:
             self.renderer.info(Text(note, style="warn"))
-        self.start_turn(model_text, images)
+        self.start_work(model_text, images)
         return None
 
     def shell(self, text: str) -> None:
@@ -1892,28 +1904,33 @@ class Interactive:
                 for c in usercommands.available(self.cwd, project=self.trusted(), taken=COMMANDS)}
         return {**COMMANDS, **mine}
 
-    def start_turn(self, text: str, images: list[tuple[str, bytes]] | None = None) -> None:
+    def start_work(self, text: str | None, images: list[tuple[str, bytes]] | None = None) -> None:
+        """Start a turn or, for /compact, summarize without sending a user message."""
         self.agent.reset_cancel()
         self.busy, self.stopping, self.quit_requested = True, False, False
-        self.turns_started += 1
+        if text is not None:
+            self.turns_started += 1
         self.turn_t0 = time.time()
         self.renderer.stream_chars = 0
 
         def work() -> None:
             try:
-                message: str | None = text
+                if text is None and not self.agent.compact():
+                    return
+                message = text
                 attached = images or []
-                while message:
-                    if not self.send(message, attached):
+                while True:
+                    if message and not self.send(message, attached):
                         break
                     attached = []
                     with self.queue_lock:
                         leftovers = self.agent.take_inbox()   # sent after the model's last step: the next message
                         if leftovers:
                             self.queued.clear()
-                    message = "\n\n".join(leftovers) if leftovers else None
-                    if message:
-                        self.renderer.user(message)
+                    if not leftovers:
+                        break
+                    message = "\n\n".join(leftovers)
+                    self.renderer.user(message)
             finally:
                 with self.queue_lock:
                     self.return_pending()
@@ -2380,7 +2397,7 @@ class Interactive:
         grid.add_column(style="dim", no_wrap=True)
         grid.add_column()
         window = cfg.get("context_window")
-        used = m["last_context_tokens"]
+        used = self.agent.context_est or m["last_context_tokens"]
         cached = f" ({100 * m['cached_tokens'] / m['input_tokens']:.0f}% cached)" if m["input_tokens"] else ""
         grid.add_row("Model", f"{cfg['model']} · {cfg.get('reasoning_effort')} · {cfg.get('provider') or 'openai-responses'}")
         grid.add_row("Account", plan_text(self.agent))
@@ -2537,6 +2554,8 @@ class Interactive:
             self.fork()
         elif cmd == "/status":
             self.status()
+        elif cmd == "/compact":
+            self.start_work(None)
         elif cmd == "/context":
             editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vi"
             path = self.dir / "transcript.json"

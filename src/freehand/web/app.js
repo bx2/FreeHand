@@ -1904,6 +1904,7 @@ function showEvent(ev) {
       endTool(addTool(ev.name, ev.args), ev);
       break;
     case "compaction_start":
+      if (ev.state) setState(ev.state);
       closeBlocks();
       add(el("div", "note", "Compacting context…"));
       break;
@@ -4517,6 +4518,11 @@ const COMMANDS = [
   ["/undo", "put the files back as they were before your last message", () => undo()],
   ["/rewind", "go back to before one of your messages", () => pickRewind()],
   ["/context", "look inside the model's context", () => showContext()],
+  ["/compact", "summarize older messages now and keep recent context (uses model tokens)", guard(async () => {
+    if (!view.session) { toast("no session yet"); return; }
+    if (atWork(view.state)) { toast("this waits until the model is done"); return; }
+    await api(at("compact"), {});
+  }, true)],
   ["/rename", "give this session a title",
    () => (view.session ? renameSession(view.session, view.state.title) : toast("there is no session yet"))],
   ["/export", "save this session as a web page",

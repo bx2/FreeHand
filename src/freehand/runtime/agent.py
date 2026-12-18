@@ -1455,22 +1455,40 @@ class Agent:
         self.journal(kind, **fields)
         self.observe(kind, **fields)
 
-    def compact_context(self, *, force: bool = False) -> bool:
+    def compact(self) -> bool:
+        """Run /compact between turns, without submitting a message or starting a new task."""
+        try:
+            with self._session_lock():
+                self.sync()
+                self._check_cancel()
+                self.load_transcript_if_edited(when="between turns")
+                return self.compact_context(force=True, reason="manual")
+        except Cancelled:
+            self.observe("compaction_failed", error="cancelled")
+        except (SessionBusy, OSError) as exc:
+            self.observe("compaction_failed", error=str(exc))
+        return False
+
+    def compact_context(self, *, force: bool = False, reason: str = "overflow") -> bool:
         opts = _compaction.settings(self.cfg)
         before = _compaction.context_tokens(self)
         # Off, compaction is still a last resort at the window's edge: a turn that overflows is lost anyway, and a
         # model that keeps its own context short never gets there. The person's start point is for opting in.
         limit = _compaction.threshold(self.cfg, opts if opts["enabled"] else {**opts, "threshold_tokens": None})
-        if not force and (limit is None or before <= limit):
-            return False
+        if not force:
+            if limit is None or before <= limit:
+                return False
+            reason = "threshold" if opts["enabled"] else "fallback"
         prepared = _compaction.prepare(self.items, opts["keep_recent_tokens"])
         if prepared is None:
+            if reason == "manual":
+                self.observe("compaction_failed", error="no older messages to summarize safely while keeping "
+                             f"the most recent {opts['keep_recent_tokens']:,} tokens")
             return False
         self._check_cancel()
         original, original_cfg = self.items, self.cfg
         last_context, context_est = self.meta["last_context_tokens"], self.context_est
         original_sha = self.transcript_sha
-        reason = "overflow" if force else "threshold" if opts["enabled"] else "fallback"
         self.observe("compaction_start", tokens_before=before, reason=reason)
         summary = ""
         try:
@@ -1483,6 +1501,9 @@ class Agent:
             for messages, previous, split in tasks:
                 if not messages and not previous:
                     continue
+                budget = original_cfg.get("max_cost_usd")
+                if budget and self.meta["cost_usd"] >= float(budget):
+                    raise ValueError("the session cost limit has been reached")
                 content = _compaction.prompt(messages, self.provider, previous, split)
                 request.items = [self.provider.user([{"type": "input_text", "text": content}])]
                 cap = int(original_cfg.get("max_output_tokens") or 16384)
@@ -1552,7 +1573,7 @@ class Agent:
         self.save_meta()
         self.compaction_event("compaction", tokens_before=before, estimated_tokens_after=self.context_est,
                               old_items=len(original), new_items=len(replacement), archive=str(archive),
-                              reason=reason, fallback=not opts["enabled"])
+                              reason=reason, fallback=reason != "manual" and not opts["enabled"])
         return True
 
     # ---- tools ------------------------------------------------------------------------------------------------------ #

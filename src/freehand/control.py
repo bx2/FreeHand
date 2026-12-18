@@ -370,7 +370,7 @@ class Controller:
             if kind == "retry":
                 self.retry = dict(event)
             elif kind in ("model_call", "text", "reasoning", "tool_start", "retry_end", "turn_end",
-                          "transport_fallback"):
+                          "transport_fallback", "compaction"):
                 self.retry = None
             self.doing = doing(event, self.doing)
             if kind == "transport_fallback":
@@ -402,6 +402,7 @@ class Controller:
         """What an interface shows around the conversation: the model, the context, the cost."""
         cfg, m = self.agent.cfg, self.agent.meta
         info = session.info(self.dir)
+        tokens = self.agent.context_est or m.get("last_context_tokens") or 0
         with self.lock:
             queued, waiting = list(self.queued), list(self.waiting)
         return {"id": self.dir.name, "title": info.get("title") or "", "cwd": str(self.cwd), "busy": self.busy,
@@ -418,8 +419,8 @@ class Controller:
                 # which saved connection it runs on: the picker keeps recent and favorite models per connection
                 "connection": cfg.get("connection_id") or "current",
                 "account": self.account(), "service": ui.service_text(cfg, str(m.get("auth") or "")),
-                "context_tokens": m.get("last_context_tokens") or 0, "context_window": cfg.get("context_window"),
-                "context_share": ui.context_share(self.agent), "cost": ui.cost_text(self.agent, long=False),
+                "context_tokens": tokens, "context_window": cfg.get("context_window"),
+                "context_share": ui.context_share(self.agent, tokens), "cost": ui.cost_text(self.agent, long=False),
                 "model_calls": m.get("model_calls", 0),
                 "since": self.asked_at if self.busy else self.elsewhere_since if self.elsewhere else None,
                 "steer": bool(hasattr(self.agent.provider, "steerable") and self.agent.provider.steerable(self.agent)),
@@ -560,7 +561,7 @@ class Controller:
                 output, ok, status = ui.bash_parts(output)
             self.emit({"type": "tool_end", "name": data["name"], "output": clip(output), "ok": ok, "status": status})
         elif kind == "compaction_start":
-            self.emit({"type": kind})
+            self.emit({"type": kind, "state": self.state()})
         elif kind in ("compaction", "compaction_failed"):
             self.emit({"type": "compaction", "note": ui.compaction_note(data), "state": self.state()})
         elif kind == "transcript_edit":
@@ -646,22 +647,33 @@ class Controller:
                     self.agent.queue_message(text, [p for p in parts if p])
                 self.emit({"type": "queue_changed", "state": self.state()})
                 return "queued"
-            if self.locked_elsewhere():
-                self.elsewhere = True
-                raise ControlError("The model is working on this session in another Freehand window or terminal. "
-                                   "Your message stays in the input: send it once that turn is done.")
-            problem = session.credentials_problem(self.agent.cfg)
-            if problem:
-                raise ControlError(problem)
-            self.invalidate_suggestion()
-            self.agent.reset_cancel()
-            self.stopping = False
-            self.busy = True
-            self.asked_at = time.time()
+            self.begin_work()
         self.emit({"type": "user", "text": text, "images": len(images or []), "n": len(self.asked())})
         self.worker = threading.Thread(target=self.work, args=(text, images or []), name="freehand-turn", daemon=True)
         self.worker.start()
         return "started"
+
+    def compact(self) -> None:
+        """A standalone summary uses the turn worker so stop and queued messages work as usual."""
+        with self.lock:
+            self.idle()
+            self.begin_work()
+        self.worker = threading.Thread(target=self.work, args=(None, []), name="freehand-compact", daemon=True)
+        self.worker.start()
+
+    def begin_work(self) -> None:
+        if self.locked_elsewhere():
+            self.elsewhere = True
+            raise ControlError("The model is working on this session in another Freehand window or terminal. "
+                               "Your message stays in the input: send it once that turn is done.")
+        problem = session.credentials_problem(self.agent.cfg)
+        if problem:
+            raise ControlError(problem)
+        self.invalidate_suggestion()
+        self.agent.reset_cancel()
+        self.stopping = False
+        self.busy = True
+        self.asked_at = time.time()
 
     def forget_waiting(self, text: str, mode: str, latest: bool = False) -> dict[str, Any] | None:
         """Delivery and withdrawal must not consume an identical message queued in the other mode."""
@@ -713,11 +725,13 @@ class Controller:
         """The messages the person sent as turns (not the ones delivered mid-turn), oldest first."""
         return [e for e in export.timeline(self.dir) if e["kind"] == "user" and not e.get("queued")]
 
-    def work(self, text: str, images: list[tuple[str, bytes]]) -> None:
+    def work(self, text: str | None, images: list[tuple[str, bytes]]) -> None:
         try:
-            message: str | None = text
-            while message:
-                if not self.turn(message, images):
+            if text is None and not self.agent.compact():
+                return
+            message = text
+            while True:
+                if message and not self.turn(message, images):
                     break
                 with self.lock:
                     leftovers = self.agent.take_pending(limit=1)
@@ -743,6 +757,10 @@ class Controller:
                 self.mine()
                 self.busy = False
                 self.stopping = False
+                if text is None:
+                    # No turn consumes steered messages when a standalone summary stops or fails.
+                    self.deferred[:0] = [(msg, [("image", base64.b64decode(p["image_url"].split(",", 1)[1]))
+                                                for p in parts]) for msg, parts in self.agent.take_pending()]
                 if self.deferred:
                     # A failed turn must not silently discard the follow-ups it never started.
                     self.emit({"type": "returned", "texts": [text for text, _ in self.deferred],
@@ -1202,7 +1220,7 @@ class Controller:
         """The transcript the model edits, item by item, for looking at: nothing here changes it."""
         rows = [item_summary(item) for item in self.agent.items]
         total = sum(r["chars"] for r in rows) or 1
-        tokens = self.agent.meta.get("last_context_tokens") or 0
+        tokens = self.agent.context_est or self.agent.meta.get("last_context_tokens") or 0
         for r in rows:                               # the API counts tokens for the whole; an item gets its share
             r["tokens"] = round(tokens * r["chars"] / total) if tokens else round(r["chars"] / 4)
         return {"items": rows, "tokens": tokens, "window": self.agent.cfg.get("context_window"),

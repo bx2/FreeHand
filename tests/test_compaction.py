@@ -429,3 +429,87 @@ def test_fallback_summarizes_once_on_overflow_then_retries(tmp_path):
     assert a.run_turn(interactive=True) == ("replied", "finished")
     assert seen == [False, True, False]
 
+
+def test_manual_compaction_skips_short_history_and_respects_the_cost_limit(tmp_path):
+    a, _ = agent(tmp_path, compaction={"enabled": False, "keep_recent_tokens": 20000})
+    seen = summarizing(a)
+    notes = []
+    a.observer = lambda kind, data: notes.append(data["error"]) if kind == "compaction_failed" else None
+    assert not a.compact()
+    assert "no older messages" in notes[-1] and "20,000" in notes[-1]
+    a.cfg["compaction"]["keep_recent_tokens"] = 200
+    a.cfg["max_cost_usd"] = a.meta["cost_usd"] = 1
+    assert not a.compact()
+    assert "cost limit" in notes[-1]
+    assert not seen and transcript(a.h) == history()
+
+
+def test_manual_compaction_does_not_write_over_another_session_owner(tmp_path):
+    a, mod = agent(tmp_path)
+    if mod.fcntl is None:
+        pytest.skip("Session locking needs fcntl")
+    seen = summarizing(a)
+    with mod.Agent(a.h)._session_lock():
+        assert not a.compact()
+    assert not seen and transcript(a.h) == history()
+
+
+def test_terminal_compact_only_summarizes_and_preserves_persistent_session(tmp_path):
+    from freehand import session
+    from freehand.runtime.agent import Agent
+    from repl_driver import Driver, wait_until
+
+    server = FakeResponses([[say("checkpoint")], [say("continued")]])
+    try:
+        opts = {"enabled": False, "threshold_tokens": 220000, "keep_recent_tokens": 200}
+        d = session.create(tmp_path, interactive=True, overrides={
+            "api_base": server.url, "model": "gpt-6.3-astra", "reasoning_effort": "persistent",
+            "context_window": 272000, "compaction": opts})
+        seed = Agent(d)
+        seed.start()
+        seed.items = history()
+        deadline = {"type": "reasoning_deadline", "deadline": "2030-01-01T00:00:00Z"}
+        seed.items.insert(1, deadline)
+        seed.meta.update(turn=7, persistent_deadline=1900000000, last_context_tokens=6000)
+        seed.save_transcript()
+        seed.save_meta()
+        drv = Driver(d, tmp_path)
+        try:
+            drv.send("/compact\r")
+            wait_until(lambda: "Context compacted:" in drv.out, what="manual compaction")
+            drv.wait_idle()
+            a = drv.app.agent
+            assert a.cfg["compaction"] == opts and a.meta["persistent_deadline"] == 1900000000
+            assert a.meta["turn"] == 7 and drv.app.turns_started == 0 and not drv.app.messages()
+            assert drv.app.context_level() == pytest.approx(a.context_est / a.cfg["context_window"])
+            assert len(server.requests) == 1 and server.requests[0]["tools"] == []
+            assert server.requests[0]["reasoning"]["effort"] == "low"
+            assert c.text(a.items[0]["content"]) == c.PREFIX + "checkpoint" + c.SUFFIX
+            assert a.items[1:] == [deadline, seed.items[-1]]
+            entries = [json.loads(line) for line in (a.log_dir / "journal.jsonl").read_text().splitlines()]
+            event = next(e for e in entries if e["kind"] == "compaction")
+            assert event["reason"] == "manual" and not event["fallback"]
+            assert json.loads(Path(event["archive"]).read_text())["items"] == seed.items
+            drv.turn("continue")
+            assert "continued" in drv.out
+        finally:
+            drv.quit()
+    finally:
+        server.close()
+    assert len(server.requests) == 2 and "/compact" not in str(server.requests)
+    assert "checkpoint" in str(server.requests[1]["input"])
+
+
+def test_retrying_a_summary_keeps_the_previous_terminal_reply():
+    from rich.console import Console
+    from freehand import tui, ui
+
+    log = tui.ScreenLog()
+    r = ui.Renderer(Console(file=log, width=100), live=True)
+    r.logc = tui.LogConsole(r.c, log)
+    r("model_call", {})
+    r.reply("Finished the earlier task")
+    r.command("/compact")
+    r("compaction_start", {"reason": "manual"})
+    r("retry", {"reason": "connection cut"})
+    assert "Finished the earlier task" in "\n".join(log.lines)
