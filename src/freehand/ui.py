@@ -2108,6 +2108,26 @@ class Interactive:
         if key in self.overrides:                       # picked since --model/--effort: /new keeps the pick
             self.overrides[key] = value
 
+    def step_effort(self, step: int) -> str:
+        """Use /effort's choices and defaults without leaving the draft or logging each keypress."""
+        if self.busy:
+            return "Change reasoning effort once the model is done"
+        cfg = self.agent.cfg
+        offered = session.model_efforts(cfg)
+        if not offered:
+            return f"The reasoning effort of {cfg['model']} cannot be set."
+        current = cfg.get("reasoning_effort")
+        if current not in offered:
+            return "Choose a supported reasoning effort with /effort"
+        at = offered.index(current) + step
+        if not 0 <= at < len(offered):
+            return f"Already at {effort_label(current, offered)}"
+        try:
+            self.set_config("reasoning_effort", offered[at])
+        except (OSError, ValueError) as exc:
+            return f"Could not save reasoning effort: {exc}"
+        return f"Reasoning effort: {effort_label(offered[at], offered)}"
+
     def select(self, title: str, rows: list[tuple[str, str]], initial: int = 0, subtitle: str = "",
                filterable: bool = True, **more: Any) -> Any:
         self.asking = title
@@ -2491,7 +2511,8 @@ class Interactive:
                 current = str(self.agent.cfg.get("reasoning_effort"))
                 pick = self.select("Reasoning effort", [(effort_label(e, offered), "current" if e == current else "")
                                                         for e in offered],
-                                   initial=offered.index(current) if current in offered else 0, filterable=False)
+                                   initial=offered.index(current) if current in offered else 0, filterable=False,
+                                   alt_moves=(",", "."), keys="alt+, lower · alt+. raise")
                 arg = offered[pick] if pick is not None else ""
             if arg in offered:
                 self.set_config("reasoning_effort", arg)
