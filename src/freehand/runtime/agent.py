@@ -1883,7 +1883,8 @@ class Agent:
                     self.journal("progress_reminder", count=progress.sent)
                     self.save_transcript()
             self.observe("model_call", turn=m["turn"])
-            checkpoint = _compaction.usage_checkpoint(self) if _compaction.settings(self.cfg)["enabled"] else None
+            # The near-window fallback needs reported usage even when automatic summaries are off.
+            checkpoint = _compaction.usage_checkpoint(self)
             try:
                 resp = self.call_model()
             except ModelError as exc:
@@ -1956,8 +1957,7 @@ class Agent:
                 self.steered(list(resp["_steered"]))
             self.account(resp)
             overflow_compacted = False
-            if checkpoint is not None:
-                self.meta["compaction_usage"] = {**checkpoint, "tokens": m["last_context_tokens"]}
+            m["compaction_usage"] = {**checkpoint, "tokens": m["last_context_tokens"]}
             refused = self.handle_refusal(resp)
             if refused:
                 self.save_transcript()
