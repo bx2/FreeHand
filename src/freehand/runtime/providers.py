@@ -204,6 +204,22 @@ def _text(parts: Any) -> str:
 
 IMAGE_REMOVED = "[harness] an attached image was removed because the API rejected it as invalid image data]"
 
+LOCAL_CLOCK = {
+    "type": "namespace", "name": "clock", "description": "Read the time or wait for an event.",
+    "tools": [
+        {"type": "function", "name": "curr_time", "description": "Return the current UTC time.",
+         "parameters": {"type": "object", "properties": {}, "additionalProperties": False}},
+        {"type": "function", "name": "sleep", "description": "Wait until the duration elapses or the user writes.",
+         "parameters": {"type": "object", "properties": {
+             "duration_ms": {"type": "integer", "minimum": 1, "maximum": 43200000}},
+             "required": ["duration_ms"], "additionalProperties": False}},
+    ],
+}
+
+
+def utc_time(timestamp: float) -> str:
+    return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(timestamp))
+
 
 # ----------------------------------------------------------------------------------------------------------------- #
 class Responses:
@@ -248,6 +264,7 @@ class Responses:
     def digest(self, resp: dict[str, Any], keep_reasoning: bool = True, *,
                persistent: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
         kept: list[dict[str, Any]] = []
+        calls: list[dict[str, Any]] = []
         text = ""
         for it in resp.get("output") or []:
             t = it.get("type")
@@ -264,10 +281,13 @@ class Responses:
                 text += _text(it.get("content"))
             elif t == "function_call":
                 kept.append({k: it[k] for k in ("type", "id", "call_id", "name", "arguments") if k in it})
+                name = it.get("name")
+                if persistent and it.get("namespace"):
+                    kept[-1]["namespace"] = it["namespace"]
+                    name = f"{it['namespace']}.{name}"
+                calls.append({"call_id": it.get("call_id"), "name": name, "arguments": it.get("arguments") or "{}"})
             else:
                 kept.append(it)
-        calls = [{"call_id": it.get("call_id"), "name": it.get("name"), "arguments": it.get("arguments") or "{}"}
-                 for it in resp.get("output") or [] if it.get("type") == "function_call"]
         return kept, calls, text
 
     def open_calls(self, items: list[dict[str, Any]]) -> list[str]:
@@ -314,7 +334,7 @@ class Responses:
         persistent = effort == "persistent"
         items = []
         for item in self.sendable(imagefiles.outgoing(agent, self.name)):
-            if not persistent and item.get("type") in self.timing_items:
+            if (not persistent or plan) and item.get("type") in self.timing_items:
                 continue
             if item.get("type") in self.UNSENT_ID and ("id" in item or "phase" in item):
                 item = {k: v for k, v in item.items() if k != "id" and (persistent or k != "phase")}
@@ -327,7 +347,18 @@ class Responses:
             "store": False, "include": ["reasoning.encrypted_content"],
             "stream": bool(cfg.get("stream", True)) or plan,       # a ChatGPT sign-in requires streaming
         }
-        if persistent:
+        if persistent and plan:
+            current = time.time()
+            deadline = agent.meta.setdefault("persistent_deadline", current + 86400)
+            body["reasoning"] = {"effort": "disabled"}
+            body["tools"] = [*body["tools"], LOCAL_CLOCK]
+            body["input"].append(self.note(
+                "<persistent_mode>Work independently until the task is complete. Check your assumptions, try "
+                "alternatives if needed, and verify the result before finishing. Use the available time when "
+                "it helps. Finish early when the goal is met.</persistent_mode>\n"
+                f"The task deadline is {utc_time(deadline)}.\n"
+                f"<current_time_reminder>It is {utc_time(current)}.</current_time_reminder>"))
+        elif persistent:
             body["reasoning"] = {"experimental": {"persistent": {"deadline": "24h"}}}
             body["tools"] = [*body["tools"], {"type": "clock"}]
         if cfg.get("service_tier") is not None:

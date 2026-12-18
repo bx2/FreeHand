@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import re
+import threading
 
 import pytest
 
@@ -22,23 +24,21 @@ TIMING = [DEADLINE, {"type": "current_time_reminder", "id": "ctr_1", "current_ti
           {"type": "clock_call_output", "id": "cco_1", "call_id": "time", "output": "2026-12-18T10:01:00Z"}]
 
 
-@pytest.mark.parametrize("kind", ["chatgpt", "api_key"])
 @pytest.mark.parametrize("transport", ["http", "websocket", "fallback"])
-def test_persistent_replays_clock_phase_and_tool_output(tmp_path, monkeypatch, kind, transport):
+def test_api_key_replays_hosted_clock_phase_and_tool_output(tmp_path, monkeypatch, transport):
     script = [[*TIMING, {**say("Working"), "phase": "commentary"}, call("bash", 1, command="echo checked")],
               [{**say("Done"), "phase": "final_answer"}], [say("Next")]]
     srv = (FakeResponses(script) if transport == "http" else
            FakeResponsesWS(script, refuse=404 if transport == "fallback" else None))
     try:
-        h = make_session(tmp_path, srv.url, auth=kind, model=MODEL, reasoning_effort="persistent",
+        h = make_session(tmp_path, srv.url, auth="api_key", model=MODEL, reasoning_effort="persistent",
                          reasoning_summary="auto", stream=False, max_output_tokens=2048, mid_turn_steering=True)
-        monkeypatch.setattr(auth.Store, "access_token", lambda self, force=False: "mock")
         monkeypatch.setattr(providers, "api_key", lambda env: "mock")
         agent = runtime.Agent(h)
         agent.start()
         agent.steerable = transport != "http"
         assert agent.submit("Check") == ("replied", "Done")
-        assert agent.meta["auth"] == kind and agent.meta["tool_calls"] == 1
+        assert agent.meta["auth"] == "api_key" and agent.meta["tool_calls"] == 1
         assert agent.submit("Next task") == ("replied", "Next")
     finally:
         srv.close()
@@ -49,9 +49,9 @@ def test_persistent_replays_clock_phase_and_tool_output(tmp_path, monkeypatch, k
         assert body["tools"] == [*agent.tools, {"type": "clock"}]
         assert body["store"] is False and body["include"] == ["reasoning.encrypted_content"]
         assert "background" not in body and "previous_response_id" not in body
-        assert ("max_output_tokens" in body) == (kind == "api_key")
+        assert body["max_output_tokens"] == 2048
         if transport != "websocket":
-            assert body["stream"] is (kind == "chatgpt")
+            assert body["stream"] is False
     items = bodies[1]["input"]
     assert [it for it in items if it["type"] in providers.Responses.timing_items] == TIMING
     assert [it["phase"] for it in bodies[2]["input"] if "phase" in it] == ["commentary", "final_answer"]
@@ -59,7 +59,7 @@ def test_persistent_replays_clock_phase_and_tool_output(tmp_path, monkeypatch, k
     if transport == "http":
         assert any(it.get("encrypted_content") == "enc0" for it in items)
     agent.cfg["reasoning_effort"] = "high"
-    fixed = agent.provider.body(agent, kind == "chatgpt")
+    fixed = agent.provider.body(agent, False)
     assert fixed["tools"] == agent.tools and fixed["reasoning"] == {"effort": "high", "summary": "auto"}
     assert not any(it["type"] in providers.Responses.timing_items or "phase" in it for it in fixed["input"])
 
@@ -78,9 +78,89 @@ def test_cli_persistent_uses_existing_chatgpt_sign_in(tmp_path, monkeypatch, fla
     finally:
         srv.close()
     assert len(srv.requests) == 2
-    assert all(b["model"] == MODEL and b["reasoning"] == PERSISTENT for b in srv.requests)
+    assert all(b["model"] == MODEL and {"type": "clock"} not in b["tools"] for b in srv.requests)
+    assert all(b["reasoning"]["effort"] == "disabled" for b in srv.requests)
     assert meta(next(session.sessions_dir().iterdir()))["auth"] == "chatgpt"
     assert "reasoning_effort" not in session.read_settings()
+
+
+@pytest.mark.parametrize("transport", ["http", "websocket", "fallback"])
+def test_chatgpt_uses_local_clock_and_one_deadline_per_turn(tmp_path, monkeypatch, transport):
+    script = [[{**call("curr_time", 1), "namespace": "clock"}],
+              [{**call("sleep", 2, duration_ms=1), "namespace": "clock"}],
+              [{**say("Done"), "phase": "final_answer"}], [say("Next")]]
+    srv = (FakeResponses(script) if transport == "http" else
+           FakeResponsesWS(script, refuse=404 if transport == "fallback" else None))
+    try:
+        h = make_session(tmp_path, srv.url, auth="chatgpt", model=MODEL, reasoning_effort="persistent",
+                         reasoning_summary="auto", stream=False, max_output_tokens=2048, mid_turn_steering=True)
+        monkeypatch.setattr(auth.Store, "access_token", lambda self, force=False: "mock")
+        agent = runtime.Agent(h)
+        agent.start()
+        agent.steerable = transport != "http"
+        assert agent.submit("Check the clock") == ("replied", "Done")
+        assert agent.meta["tool_calls"] == 2 and agent.meta["bash_calls"] == 0
+        deadline = agent.meta["persistent_deadline"]
+        agent.meta["persistent_deadline"] = 1
+        assert agent.submit("Next task") == ("replied", "Next")
+        assert agent.meta["persistent_deadline"] > deadline
+    finally:
+        srv.close()
+    bodies = srv.requests if transport == "http" else srv.http if transport == "fallback" else srv.creates
+    assert len(bodies) == 4
+    for body in bodies:
+        assert body["reasoning"] == {"effort": "disabled", "summary": "auto"}
+        assert body["tools"][:-1] == agent.tools
+        clock = body["tools"][-1]
+        assert clock["type"] == "namespace" and clock["name"] == "clock"
+        assert [t["name"] for t in clock["tools"]] == ["curr_time", "sleep"]
+        assert body["store"] is False and "max_output_tokens" not in body
+        if transport != "websocket":
+            assert body["stream"] is True
+        note = body["input"][-1]
+        assert note["role"] == "developer" and "<current_time_reminder>" in note["content"][0]["text"]
+    for body in bodies[:3]:
+        assert providers.utc_time(deadline) in body["input"][-1]["content"][0]["text"]
+    items = bodies[2]["input"]
+    assert [it.get("namespace") for it in items if it["type"] == "function_call"] == ["clock", "clock"]
+    results = [it["output"] for it in items if it["type"] == "function_call_output"]
+    assert re.fullmatch(r"It is .* UTC\.", results[0]) and results[1].startswith("Waited")
+    assert not any("<persistent_mode>" in str(it) for it in transcript(h))
+    agent.cfg["reasoning_effort"] = "high"
+    fixed = agent.provider.body(agent, True)
+    assert fixed["tools"] == agent.tools and fixed["reasoning"] == {"effort": "high", "summary": "auto"}
+    assert "<persistent_mode>" not in str(fixed)
+
+
+def test_local_sleep_wakes_for_messages_and_cancellation(tmp_path):
+    agent = runtime.Agent(tmp_path)
+    agent.meta["persistent_deadline"] = runtime.now() + 60
+    assert "requires" in agent.clock_sleep(-1)
+    timer = threading.Timer(0.01, agent.queue_message, args=("stop waiting",))
+    timer.start()
+    try:
+        assert "interrupted" in agent.clock_sleep(2000)
+        assert agent.take_inbox() == ["stop waiting"]
+    finally:
+        timer.join()
+    agent.cancel()
+    with pytest.raises(runtime.Cancelled):
+        agent.clock_sleep(2000)
+
+
+def test_local_deadline_survives_restart_and_caps_sleep(tmp_path, monkeypatch):
+    h = make_session(tmp_path, "http://127.0.0.1:1", auth="chatgpt", model=MODEL, reasoning_effort="persistent")
+    agent = runtime.Agent(h)
+    agent.start()
+    agent.meta["persistent_deadline"] = runtime.now() - 1
+    agent.save_meta()
+    resumed = runtime.Agent(h)
+    assert resumed.start()
+    monkeypatch.setattr(resumed, "_sleep", lambda _: pytest.fail("slept past deadline"))
+    monkeypatch.setattr(resumed, "call_model", lambda: pytest.fail("sent request past deadline"))
+    assert resumed.clock_sleep(43200000).startswith("Waited")
+    status, summary = resumed.run_turn()
+    assert status == "error" and "deadline" in summary
 
 
 def test_persistent_is_never_an_automatic_effort_choice(tmp_path, monkeypatch, capsys):
@@ -169,19 +249,30 @@ def test_deadline_expiry_preserves_output_and_ends_the_turn(tmp_path, monkeypatc
     assert DEADLINE in transcript(h) and "Partial result" in json.dumps(transcript(h))
 
 
-def test_persistent_compaction_keeps_the_deadline_and_summary_tool_free(tmp_path):
+@pytest.mark.parametrize("plan", [False, True])
+def test_persistent_compaction_keeps_the_deadline_and_summary_tool_free(tmp_path, monkeypatch, plan):
     srv = FakeResponses([[say("checkpoint")], [say("done")]])
     try:
-        h = make_session(tmp_path, srv.url, model=MODEL, reasoning_effort="persistent",
+        monkeypatch.setattr(auth.Store, "access_token", lambda self, force=False: "mock")
+        h = make_session(tmp_path, srv.url, model=MODEL, auth="chatgpt" if plan else "api_key",
+                         reasoning_effort="persistent",
                          compaction={"enabled": True, "threshold_tokens": 2000, "keep_recent_tokens": 200})
         agent = runtime.Agent(h)
         agent.start()
-        agent.items = [agent.provider.user([{"type": "input_text", "text": "first"}]), DEADLINE,
-                       say("old" * 5000), agent.provider.user([{"type": "input_text", "text": "next" * 250}])]
+        agent.items = [agent.provider.user([{"type": "input_text", "text": "first"}])]
+        if plan:
+            deadline = agent.meta["persistent_deadline"] = runtime.now() + 120
+        else:
+            agent.items.append(DEADLINE)
+        agent.items += [say("old" * 5000), agent.provider.user([{"type": "input_text", "text": "next" * 250}])]
         agent.save_transcript()
         assert agent.run_turn() == ("done", "done")
     finally:
         srv.close()
     summary, continuation = srv.requests
     assert summary["tools"] == [] and summary["reasoning"] == {"effort": "low"}
-    assert continuation["reasoning"] == PERSISTENT and continuation["input"].count(DEADLINE) == 1
+    if plan:
+        assert continuation["reasoning"] == {"effort": "disabled"}
+        assert providers.utc_time(deadline) in continuation["input"][-1]["content"][0]["text"]
+    else:
+        assert continuation["reasoning"] == PERSISTENT and continuation["input"].count(DEADLINE) == 1

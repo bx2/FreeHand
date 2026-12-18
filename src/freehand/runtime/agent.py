@@ -851,6 +851,20 @@ class Agent:
         if self._cancel.wait(seconds):
             raise Cancelled()
 
+    def clock_sleep(self, duration_ms: Any) -> str:
+        if type(duration_ms) is not int or not 1 <= duration_ms <= 43200000:
+            return "clock.sleep requires an integer duration_ms from 1 to 43200000."
+        start = time.monotonic()
+        end = start + min(duration_ms / 1000, self.meta["persistent_deadline"] - now())
+        while True:
+            with self._inbox_lock:
+                if self._inbox:
+                    return "Sleep interrupted by a user message."
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return f"Waited {time.monotonic() - start:.3f} seconds."
+            self._sleep(min(remaining, 0.25))
+
     def queue_message(self, text: str, images: list[dict[str, Any]] | None = None) -> None:
         """Keep a whole message for the next call. Only text-only messages use the live steering transport."""
         with self._inbox_lock:
@@ -1830,6 +1844,8 @@ class Agent:
         persistent = self.cfg.get("reasoning_effort") == "persistent"
         if persistent and not supports_persistent(self.provider.name, self.cfg.get("model")):
             return "error", PERSISTENT_REQUIREMENT
+        if interactive:
+            self.meta.pop("persistent_deadline", None)
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0
@@ -1837,6 +1853,8 @@ class Agent:
         overflow_compacted = False
         while True:
             m = self.meta
+            if persistent and "persistent_deadline" in m and now() >= m["persistent_deadline"]:
+                return "error", "The persistent reasoning deadline expired."
             if m["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
                 return "stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached"
             if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
@@ -2001,6 +2019,10 @@ class Agent:
                     try:
                         if name == "bash":
                             result = self.tool_bash(args, k)
+                        elif persistent and m["auth"] == "chatgpt" and name == "clock.curr_time":
+                            result = f"It is {_providers.utc_time(now())}."
+                        elif persistent and m["auth"] == "chatgpt" and name == "clock.sleep":
+                            result = self.clock_sleep(args.get("duration_ms"))
                         else:
                             result = f"unknown tool {name}"
                     except Cancelled:
