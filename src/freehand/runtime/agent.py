@@ -86,7 +86,7 @@ NON_RETRYABLE_CODES = {
     "chatpass_v2_invalid_authorization_context", "insufficient_quota",
     "quota_exceeded", "usage_limit_reached", "billing_hard_limit_reached", "invalid_api_key",
     "authentication_error", "permission_error", "invalid_request_error", "context_length_exceeded",
-    "model_not_found", "content_policy_violation",
+    "model_not_found", "content_policy_violation", "reasoning_deadline_exceeded",
 }
 USAGE_LIMIT_CODE = "subscription_sharing_usage_limit_exceeded"
 
@@ -192,6 +192,15 @@ def base_model(model: Any) -> str:
         if i >= 0:
             return low[i:]
     return max((k for k in PRICING if low.endswith("-" + k)), key=len, default=slug)
+
+
+PERSISTENT_MODEL = "gpt-6.3-astra"
+PERSISTENT_REQUIREMENT = f"Persistent mode requires {PERSISTENT_MODEL} on the OpenAI Responses API."
+
+
+def supports_persistent(provider: Any, model: Any) -> bool:
+    return (provider or _providers.RESPONSES) == _providers.RESPONSES and base_model(model) == PERSISTENT_MODEL
+
 
 DEFAULT_CONFIG: dict[str, Any] = {
     "model": "gpt-6-astra",
@@ -1476,6 +1485,8 @@ class Agent:
                     extra.pop(key, None)
                 request.cfg = {**original_cfg, "max_output_tokens": cap, "mid_turn_steering": "off",
                                "parallel_tool_calls": True, "request_extra": extra}
+                if request.cfg.get("reasoning_effort") == "persistent":
+                    request.cfg["reasoning_effort"] = "low"
                 resp = self.call_model()
                 self.account(resp)
                 self.meta["last_context_tokens"], self.context_est = last_context, context_est
@@ -1503,6 +1514,10 @@ class Agent:
         self._check_cancel()
         replacement = [self.provider.user([{"type": "input_text", "text":
                                            _compaction.PREFIX + summary + _compaction.SUFFIX}]), *prepared["kept"]]
+        if self.cfg.get("reasoning_effort") == "persistent":
+            deadline = next((it for it in reversed(original) if it.get("type") == "reasoning_deadline"), None)
+            if deadline and deadline not in prepared["kept"]:
+                replacement.insert(1, deadline)
         if not summary or _compaction.estimate(replacement) >= _compaction.estimate(original):
             self.compaction_event("compaction_failed", error="the summary would not reduce the context")
             return False
@@ -1812,6 +1827,9 @@ class Agent:
         """Call the model and run its tools until the turn ends; returns (status, summary). A turn ends when the model
         replies without a tool call (summary = the reply; status "done" headless, "replied" interactive) or a stop
         condition is reached."""
+        persistent = self.cfg.get("reasoning_effort") == "persistent"
+        if persistent and not supports_persistent(self.provider.name, self.cfg.get("model")):
+            return "error", PERSISTENT_REQUIREMENT
         # Keep session-wide turn numbers while giving each run its own loop budget.
         start_turn = self.meta["turn"]
         empty_replies = 0
@@ -1852,6 +1870,9 @@ class Agent:
                 resp = self.call_model()
             except ModelError as exc:
                 # An effort validation error cannot be repaired by rewriting the conversation or dropping thinking.
+                if persistent and exc.status == 400 and re.search(
+                        r"\bpersistent\b|reasoning_deadline|\bclock\b", exc.body, re.I):
+                    return "error", self.failure_text(exc)
                 if exc.status == 400 and re.search(r"\beffort\b|\breasoning_effort\b", exc.body, re.I):
                     return "error", self.failure_text(exc)
                 if _compaction.overflow(exc):
@@ -1924,12 +1945,22 @@ class Agent:
                 self.save_transcript()
                 self.save_meta()
                 return "stopped_refusal", refused
-            new_items, calls, reply = self.provider.digest(resp, bool(self.cfg.get("keep_reasoning_items", True)))
+            if persistent:
+                new_items, calls, reply = self.provider.digest(resp, persistent=True)
+            else:
+                keep_reasoning = bool(self.cfg.get("keep_reasoning_items", True))
+                new_items, calls, reply = self.provider.digest(resp, keep_reasoning)
+            if persistent and (resp.get("incomplete_details") or {}).get("reason") == "reasoning_deadline_exceeded":
+                self.items.extend(new_items)
+                self.save_transcript()
+                if reply:
+                    self.journal("assistant", text=reply)
+                return "error", "OpenAI's persistent reasoning deadline expired."
             if not calls and not reply.strip() and resp.get("status") != "incomplete":
                 # A completed API request can still contain no answer. Retry without adding empty assistant turns
                 # or extra harness notes to the context; the trace and usage keep every attempt.
                 empty_replies += 1
-                self.items.extend(item for item in new_items if item.get("role") == "user")
+                self.items.extend(item for item in new_items if persistent or item.get("role") == "user")
                 self.save_transcript()
                 self.save_meta()
                 if empty_replies >= 3:

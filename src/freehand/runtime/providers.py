@@ -213,6 +213,7 @@ class Responses:
     api_base = "https://api.openai.com/v1"
     api_key_env = "OPENAI_API_KEY"
     image_part = "an input_image part"
+    timing_items = ("reasoning_deadline", "current_time_reminder", "clock_call", "clock_call_output")
 
     def user(self, parts: list[dict[str, Any]]) -> dict[str, Any]:
         return {"type": "message", "role": "user", "content": parts}
@@ -244,7 +245,8 @@ class Responses:
     def tool_result(self, call_id: str, output: str) -> dict[str, Any]:
         return {"type": "function_call_output", "call_id": call_id, "output": output}
 
-    def digest(self, resp: dict[str, Any], keep_reasoning: bool = True) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
+    def digest(self, resp: dict[str, Any], keep_reasoning: bool = True, *,
+               persistent: bool = False) -> tuple[list[dict[str, Any]], list[dict[str, Any]], str]:
         kept: list[dict[str, Any]] = []
         text = ""
         for it in resp.get("output") or []:
@@ -257,6 +259,8 @@ class Responses:
             elif t == "message":
                 kept.append({"type": "message", "role": it.get("role", "assistant"), "id": it.get("id"),
                              "content": it.get("content", [])})
+                if persistent and it.get("phase"):
+                    kept[-1]["phase"] = it["phase"]
                 text += _text(it.get("content"))
             elif t == "function_call":
                 kept.append({k: it[k] for k in ("type", "id", "call_id", "name", "arguments") if k in it})
@@ -306,16 +310,26 @@ class Responses:
 
     def body(self, agent: Any, plan: bool) -> dict[str, Any]:
         cfg = agent.cfg
-        items = [{k: v for k, v in it.items() if k != "id"} if it.get("type") in self.UNSENT_ID and "id" in it else it
-                 for it in self.sendable(imagefiles.outgoing(agent, self.name))]
         effort = cfg.get("reasoning_effort") or "medium"
+        persistent = effort == "persistent"
+        items = []
+        for item in self.sendable(imagefiles.outgoing(agent, self.name)):
+            if not persistent and item.get("type") in self.timing_items:
+                continue
+            if item.get("type") in self.UNSENT_ID and ("id" in item or "phase" in item):
+                item = {k: v for k, v in item.items() if k != "id" and (persistent or k != "phase")}
+            items.append(item)
         body: dict[str, Any] = {
-            "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items, "tools": agent.tools,
+            "model": deployment(cfg["model"], cfg.get("accounts")), "instructions": agent.prompt, "input": items,
+            "tools": agent.tools,
             "parallel_tool_calls": bool(cfg.get("parallel_tool_calls", True)),
             "reasoning": {"effort": effort},
             "store": False, "include": ["reasoning.encrypted_content"],
             "stream": bool(cfg.get("stream", True)) or plan,       # a ChatGPT sign-in requires streaming
         }
+        if persistent:
+            body["reasoning"] = {"experimental": {"persistent": {"deadline": "24h"}}}
+            body["tools"] = [*body["tools"], {"type": "clock"}]
         if cfg.get("service_tier") is not None:
             body["service_tier"] = cfg["service_tier"]
         if cfg.get("reasoning_summary"):

@@ -1227,8 +1227,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--fork", "--fork-session", dest="fork", action="store_true",
                         help="with --resume or -c: go on in a copy of the session, leaving it as it was")
     parser.add_argument("--model", dest="session_model", help="model for this session")
-    parser.add_argument("--effort", dest="session_effort", choices=["none", "low", "medium", "high", "xhigh", "max"],
-                        help="reasoning effort for this session, among those the model takes (none: thinking off)")
+    reasoning = parser.add_mutually_exclusive_group()
+    reasoning.add_argument("--effort", dest="session_effort",
+                           choices=["none", "low", "medium", "high", "xhigh", "max", "persistent"],
+                           help="reasoning effort for this session, among those the model takes (none: thinking off)")
+    reasoning.add_argument("--persistent", dest="session_effort", action="store_const", const="persistent",
+                           help="use GPT-6.3 Astra for up to 24 hours per task (ChatGPT sign-in or API key)")
     parser.add_argument("--provider", choices=list(providers.PROVIDERS),
                         help="the model API: OpenAI Responses (default; ChatGPT sign-in or OPENAI_API_KEY), Anthropic "
                              "(ANTHROPIC_API_KEY), Copilot (official SDK), or OpenAI-compatible Chat Completions "
@@ -1347,6 +1351,8 @@ def main(argv: list[str] | None = None) -> int:
     rest, first = first_message(sys.argv[1:] if argv is None else list(argv), commands)
     args = parse(parser, rest)
     args.first = first
+    if args.session_effort == "persistent" and not args.session_model:
+        args.session_model = runtime.PERSISTENT_MODEL
     if first is not None and args.task is not None:
         parser.error(f"give the task once: after -p, or as {first!r} without -p")
     from freehand import session
@@ -1371,6 +1377,9 @@ def main(argv: list[str] | None = None) -> int:
                                    overrides={k: v for k, v in overrides.items() if k != "reasoning_effort"})
         offered = session.model_efforts(probe)
         if args.session_effort not in offered:
+            if args.session_effort == "persistent":
+                print(runtime.PERSISTENT_REQUIREMENT, file=sys.stderr)
+                return 2
             print(f"{probe.get('model')} takes the reasoning effort {', '.join(offered)}." if offered else
                   f"The reasoning effort of {probe.get('model')} cannot be set.", file=sys.stderr)
             return 2

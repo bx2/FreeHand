@@ -403,7 +403,10 @@ const effortName = (effort, offered) => (effort === "none" ? "Off"
 // and thinking is never turned off in place of a level.
 const LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
 function fitEffort(effort, offered) {
-  if (!offered?.length || offered.includes(effort)) return effort;
+  if (offered?.includes(effort)) return effort;
+  if (effort === "persistent") effort = "high";
+  offered = offered?.filter((e) => e !== "persistent");
+  if (!offered?.length) return effort;
   const at = LEVELS.includes(effort) ? LEVELS.indexOf(effort) : LEVELS.indexOf("high");
   const on = offered.filter((e) => e !== "none"), choices = on.length ? on : offered;
   const far = (e) => Math.abs(LEVELS.indexOf(e) - at);
