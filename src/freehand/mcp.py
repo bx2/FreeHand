@@ -19,6 +19,7 @@ elicitation) are answered "not supported".
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -307,6 +308,10 @@ def _socket_path(name: str, spec: dict[str, Any]) -> Path:
     return path
 
 
+class _NoListener(McpError):
+    pass
+
+
 def _sock_call(sock_path: Path, payload: dict[str, Any], timeout: float) -> dict[str, Any]:
     if isinstance(timeout, bool) or not (0 < timeout < float("inf")):
         raise McpError("timeout must be a positive finite number")
@@ -322,6 +327,8 @@ def _sock_call(sock_path: Path, payload: dict[str, Any], timeout: float) -> dict
                 buf.extend(chunk)
         except TimeoutError:
             raise McpError(f"no answer from the server in {timeout:g} seconds") from None
+        except (FileNotFoundError, ConnectionRefusedError) as exc:
+            raise _NoListener(f"the persistent MCP proxy could not be reached ({exc.strerror or exc})") from None
         except OSError as exc:
             raise McpError(f"the persistent MCP proxy could not be reached ({exc.strerror or exc})") from None
     raw = buf.decode("utf-8", "replace").strip()
@@ -361,7 +368,6 @@ def serve_daemon(name: str, spec: dict[str, Any], idle_s: float = DAEMON_IDLE_S)
     if not hasattr(socket, "AF_UNIX"):
         return 1
     sock_path = _socket_path(name, spec)
-    sock_path.unlink(missing_ok=True)
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     sock_id: tuple[int, int] | None = None
     old_umask = os.umask(0o177)
@@ -369,9 +375,15 @@ def serve_daemon(name: str, spec: dict[str, Any], idle_s: float = DAEMON_IDLE_S)
         srv.bind(str(sock_path))
         sock_id = _socket_id(sock_path)
         os.chmod(sock_path, 0o600)
+        srv.listen(16)
+    except OSError as exc:
+        srv.close()
+        if sock_id is None and exc.errno == errno.EADDRINUSE:
+            return 0
+        _unlink_socket(sock_path, sock_id)
+        raise
     finally:
         os.umask(old_umask)
-    srv.listen(16)
     srv.settimeout(1.0)
     lock = threading.Lock()
     last_active = time.time()
@@ -450,13 +462,18 @@ class PersistentClient:
         self.sock = _socket_path(name, spec)
 
     def _ensure(self) -> None:
-        if self.sock.exists():
-            sock_id = _socket_id(self.sock)
+        sock_id = _socket_id(self.sock)
+        if sock_id is not None:
             try:
-                _sock_call(self.sock, {"op": "ping"}, timeout=2.0)
+                _sock_call(self.sock, {"op": "ping"}, timeout=self.timeout)
                 return
-            except (OSError, McpError, ValueError):
+            except _NoListener:
+                if not self.sock.is_socket() and self.sock.exists():
+                    raise
                 _unlink_socket(self.sock, sock_id)
+            except McpError:
+                if _socket_id(self.sock) == sock_id:
+                    raise
         # The desktop app's bundled CLI is a frozen binary that takes Freehand's arguments, not Python's -m.
         command = ([sys.executable, "mcp", "_daemon", self.name] if getattr(sys, "frozen", False)
                    else pylaunch.module_command("freehand", "mcp", "_daemon", self.name))
