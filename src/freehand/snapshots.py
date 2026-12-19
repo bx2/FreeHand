@@ -427,14 +427,22 @@ class Snapshots:
         parts = [p for p in out.split("\0") if p]
         return [(parts[i], parts[i + 1]) for i in range(0, len(parts) - 1, 2)]
 
-    def undo(self, require_end: bool = False,
-             force: bool = False) -> tuple[dict[str, Any], list[tuple[str, str]]] | None:
-        """Take back the last turn's edits and drop its checkpoint. Returns (checkpoint, changes), or None."""
-        entries = self.entries()
-        if not entries:
-            return None
-        last = entries[-1]
+    def drop_empty(self, commit: str) -> None:
         with self._locked():
+            entries = self.entries()
+            if entries and entries[-1]["commit"] == commit:
+                self._save(entries[:-1])
+
+    def undo(self, require_end: bool = False, force: bool = False,
+             expected: str | None = None) -> tuple[dict[str, Any], list[tuple[str, str]]] | None:
+        """Take back the last turn's edits and drop its checkpoint. Returns (checkpoint, changes), or None."""
+        with self._locked():
+            entries = self.entries()
+            if expected and (not entries or entries[-1]["commit"] != expected):
+                raise SnapshotError("The latest checkpoint changed. Review the files again before undoing.")
+            if not entries:
+                return None
+            last = entries[-1]
             planned = self.plan([last])
             if require_end and planned is None:
                 raise SnapshotError("This checkpoint has no recorded turn end. Its authorship cannot be established; "
@@ -497,10 +505,8 @@ class Snapshots:
             if result is None:
                 self._remove(path)
             elif isinstance(result, bytes):
-                self._clear_dir(path)
                 safepath.write_bytes(self.workdir, self.workdir / path, result)
             else:
-                self._clear_dir(path)
                 by_source.setdefault(source, []).append(path)
         for source, paths in by_source.items():
             for i in range(0, len(paths), 200):
@@ -557,22 +563,19 @@ class Snapshots:
                     # Do not follow links: removing a link does not remove the repository it points to.
                     for directory, _, _ in os.walk(target, onerror=unreadable, followlinks=False):
                         check(Path(directory))
+                    raise SnapshotError(f"Cannot replace a directory at {path} with a file. "
+                                        "No files were changed; move the directory first and retry.")
         except OSError as exc:
             raise SnapshotError(f"Cannot check restore paths: {exc}. "
                                 "No files were changed; checkpoints were kept.") from None
 
     def _remove(self, path: str) -> None:
         target = self.workdir / path
-        safepath.remove(self.workdir, target)
+        safepath.check_within(self.workdir, target).unlink(missing_ok=True)
         parent = target.parent
         while parent != self.workdir and not parent.is_symlink() and parent.is_dir() and not any(parent.iterdir()):
             parent.rmdir()
             parent = parent.parent
-
-    def _clear_dir(self, path: str) -> None:
-        target = self.workdir / path
-        if target.is_dir() and not target.is_symlink():
-            safepath.remove(self.workdir, target)
 
     def _restore(self, commit: str, changes: list[tuple[str, str]] | None = None) -> list[tuple[str, str]]:
         if changes is None:
@@ -583,7 +586,6 @@ class Snapshots:
             if status == "A":
                 self._remove(path)
             else:
-                self._clear_dir(path)
                 to_checkout.append(path)
         for i in range(0, len(to_checkout), 200):
             self._git("checkout", commit, "--", *(f":(literal){p}" for p in to_checkout[i:i + 200]))

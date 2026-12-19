@@ -720,7 +720,7 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
     src = info(d)
     new = create(Path(src.get("cwd") or Path.cwd()), interactive=bool(src.get("interactive", True)),
                  project=project_path(src) is not None)
-    for name in ("config.json", "prompt.md", "snapshots.json"):
+    for name in ("config.json", "prompt.md"):
         if (d / name).exists():
             shutil.copy2(d / name, new / name)
     for name in ("images", imagefiles.DIRECTORY, "snapshots.git"):
@@ -743,7 +743,14 @@ def fork(d: Path, items: list[dict[str, Any]] | None = None, messages: list[dict
             messages = json.loads((d / "messages.json").read_text(encoding="utf-8"))
         except (FileNotFoundError, ValueError):
             messages = []
+        if rewind_users is not None:
+            messages = messages[:rewind_users]
     _atomic_write_json(new / "messages.json", messages)
+    if (d / "snapshots.json").exists():
+        from freehand.snapshots import Snapshots
+        kept = {m["commit"] for m in messages if isinstance(m, dict) and m.get("commit")}
+        entries = Snapshots(d, Path(src.get("cwd") or Path.cwd())).entries()
+        _atomic_write_json(new / "snapshots.json", [e for e in entries if e.get("commit") in kept])
     (new / ".state").mkdir(exist_ok=True)
     meta = {**meta, "status": "idle", "finish_summary": None}
     _atomic_write_json(new / ".state" / "meta.json", meta)

@@ -1340,6 +1340,7 @@ class Interactive:
             self.prefill = first
 
     def open(self, session_dir: Path) -> None:
+        self._wait_snapshot()
         self.dir = session_dir
         self.agent = Agent(session_dir)
         self.agent.log_to_stderr = False
@@ -2006,13 +2007,23 @@ class Interactive:
 
     def send(self, text: str, images: list[tuple[str, bytes]] | None = None) -> bool:
         """Run one turn (in the working thread). Returns False when the turn was interrupted or failed."""
+        self._wait_snapshot()
         self.agent.sync()                    # turns run meanwhile by another Freehand on this session come first
         asked, at, sent = text, len(self.agent.items), time.time()
 
+        checkpoint: str | None = None
+        cancelled_early = False
+        state_lock = threading.Lock()
+
         def record(commit: str | None) -> None:
+            nonlocal checkpoint
             with self.snap_lock:
                 self.save_messages(self.messages()
                                    + [{"items": at, "commit": commit, "text": asked[:4000], "time": sent}])
+            with state_lock:
+                checkpoint = commit
+                if cancelled_early and commit:
+                    self.snaps.finish(commit, commit)
         # the snapshot of the files is taken while the model is first called: commands wait for it, the model does not
         ready = self.snaps.checkpoint_async(tui.fit((asked.strip().splitlines() or [""])[0], 80), record,
                                             lock=self.snap_lock)
@@ -2045,6 +2056,10 @@ class Interactive:
             status, summary = self.agent.submit(text, [p for p in parts if p], clear_cancel=False, on_cancel=stopped)
         except (Cancelled, KeyboardInterrupt):
             self.agent.tools_gate = None
+            with state_lock:
+                cancelled_early = checkpoint is None
+            if not cancelled_early:
+                self.finish_snapshot(checkpoint)
             self._said = ""
             self.wait_stage(cut=True)
             self.renderer.interrupted()
@@ -2052,6 +2067,8 @@ class Interactive:
             return False
         except SessionBusy as exc:
             ready.wait()
+            if checkpoint:
+                self.snaps.finish(checkpoint, checkpoint)
             self.agent.tools_gate = None
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
@@ -2060,13 +2077,14 @@ class Interactive:
         except Exception as exc:  # noqa: BLE001
             ready.wait()
             self.agent.tools_gate = None
+            self.finish_snapshot(checkpoint)
             self.wait_stage(cut=True)
             self.renderer.settle(finished=False)
             self.renderer.close_turn(Text(f"error: {exc!r}", style="err"))
             return False
         ready.wait()
         self.agent.tools_gate = None
-        self.finish_snapshot()
+        self.finish_snapshot(checkpoint)
         if self.snaps.disabled and not self.snap_warned:
             self.renderer.notice(self.snaps.disabled, "warn")
             self.snap_warned = True
@@ -2212,9 +2230,9 @@ class Interactive:
         changes: list[tuple[str, str]] = []
         if record and record.get("commit") and not self.snaps.disabled:
             try:
-                changes = self.snaps.changes_since(record["commit"])
-            except SnapshotError:
-                changes = []
+                changes = self.preview_changes(record["commit"])
+            except SnapshotError as exc:
+                self.say(f"File restore unavailable: {exc}", "warn")
         files = f"{len(changes)} file{'s' * (len(changes) != 1)}"
         options = ([("Restore code and conversation", f"{files} and everything from this message on")]
                    if changes and cut is not None else [])
@@ -2233,11 +2251,11 @@ class Interactive:
         if "code" in what and record:
             try:
                 try:
-                    self.snaps.restore_to(record["commit"])
+                    self.snaps.restore_to(record["commit"], require_end=True)
                 except SnapshotConflict as exc:
                     if not self.overwrite_ok(exc):
                         return
-                    self.snaps.restore_to(record["commit"], force=True)
+                    self.snaps.restore_to(record["commit"], require_end=True, force=True)
             except SnapshotError as exc:
                 self.say(f"The files could not be restored: {exc}", "err")
                 return
@@ -2275,14 +2293,16 @@ class Interactive:
         if self.agent.items:
             self.replay(resumed=False, every=every)
 
-    def finish_snapshot(self) -> None:
+    def finish_snapshot(self, commit: str | None) -> None:
         """The turn's end, as the browser records it: undo and rewind then take back only the turn's own edits."""
-        entries = [] if self.snaps.disabled else self.snaps.entries()
-        if entries and not entries[-1].get("end"):
+        if commit and not self.snaps.disabled:
             try:
-                self.snaps.finish(entries[-1]["commit"], self.snaps.diff(entries[-1]["commit"], max_chars=0)["to"])
+                self.snaps.finish(commit, self.snaps.diff(commit, max_chars=0)["to"])
             except SnapshotError:
                 pass
+
+    def preview_changes(self, commit: str) -> list[tuple[str, str]]:
+        return [(f["status"], f["path"]) for f in self.snaps.preview_restore_to(commit)]
 
     def overwrite_ok(self, exc: SnapshotConflict) -> bool:
         self.say(str(exc), "warn")
@@ -2323,10 +2343,15 @@ class Interactive:
             self.say("Nothing to undo in this session.", "dim")
             return
         last = entries[-1]
-        changes = self.snaps.changes_since(last["commit"])
+        try:
+            changes = self.preview_changes(last["commit"])
+            if not changes:
+                self.snaps.drop_empty(last["commit"])
+        except SnapshotError as exc:
+            self.say(f"The files could not be restored: {exc}", "err")
+            return
         if not changes:
-            self.snaps._save(entries[:-1])
-            self.say(f"No file changes since before “{label_text(last)}”. /undo again to go further back.", "dim")
+            self.say(f"No changes to undo from “{label_text(last)}”. /undo again to go further back.", "dim")
             return
         names = {"A": "remove (added)", "M": "restore", "D": "restore (deleted)"}
         listing = Text(f"Restore the files to how they were before “{label_text(last)}”:")
@@ -2343,11 +2368,11 @@ class Interactive:
             return
         try:
             try:
-                _, done = self.snaps.undo() or (None, [])
+                _, done = self.snaps.undo(require_end=True, expected=last["commit"]) or (None, [])
             except SnapshotConflict as exc:
                 if not self.overwrite_ok(exc):
                     return
-                _, done = self.snaps.undo(force=True) or (None, [])
+                _, done = self.snaps.undo(require_end=True, force=True, expected=last["commit"]) or (None, [])
         except SnapshotError as exc:
             self.say(f"The files could not be restored: {exc}", "err")
             return
