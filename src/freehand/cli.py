@@ -571,8 +571,15 @@ def ask_trust(cwd: Path) -> bool | None:
     return pick == 0
 
 
+def fork_session(d: Path) -> Path:
+    from freehand import session
+    branch = session.fork(d)
+    print(f"Forked {d.name} into {branch.name}.", file=sys.stderr)
+    return branch
+
+
 def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = False, *, cont: bool = False,
-              resume: str | None = None) -> int:
+              resume: str | None = None, fork: bool = False) -> int:
     """Headless: one task, activity on stderr, the model's final reply on stdout. With *cont* or *resume* the
     task is the next message of an earlier session; `-` reads the task from standard input."""
     from rich.console import Console
@@ -598,6 +605,8 @@ def run_print(task: str, cwd: Path, overrides: dict[str, Any], as_json: bool = F
     console = Console(stderr=True, highlight=False)
     json_out = sys.stdout if as_json else None
     if d is not None:
+        if fork:
+            d = fork_session(d)
         bound = [k for k in ("provider", "api_base", "api_key_env") if k in overrides]
         if bound:                                    # a session keeps the API it was started with
             flags = ", ".join("--" + k.replace("_", "-") for k in bound)
@@ -697,9 +706,7 @@ def run_interactive(cwd: Path, args: argparse.Namespace, overrides: dict[str, An
     d = pick_session(cwd, args.resume or None, args.cont) if (args.cont or args.resume is not None) else None
     resumed = d is not None
     if d is not None and getattr(args, "fork", False):   # --fork: go on in a copy; the session picked stays as it was
-        before = d.name
-        d = session.fork(d)
-        print(f"Forked {before} into {d.name}.", file=sys.stderr)
+        d = fork_session(d)
     if d is None:
         if session.trust(cwd) is None and ask_trust(cwd) is None:
             return 0
@@ -1386,7 +1393,7 @@ def main(argv: list[str] | None = None) -> int:
                   f"The reasoning effort of {probe.get('model')} cannot be set.", file=sys.stderr)
             return 2
     if args.task is not None:
-        return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume)
+        return run_print(args.task, cwd, overrides, args.json, cont=args.cont, resume=args.resume, fork=args.fork)
     return run_interactive(cwd, args, overrides)
 
 if __name__ == "__main__":
