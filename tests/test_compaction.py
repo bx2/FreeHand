@@ -513,3 +513,46 @@ def test_retrying_a_summary_keeps_the_previous_terminal_reply():
     r("compaction_start", {"reason": "manual"})
     r("retry", {"reason": "connection cut"})
     assert "Finished the earlier task" in "\n".join(log.lines)
+
+
+@pytest.mark.parametrize("limit,known", [(0, True), (1, False)])
+@pytest.mark.parametrize("action", ["turn", "manual"])
+def test_zero_budget_or_unknown_spend_stops_before_a_request(tmp_path, limit, known, action):
+    a, _ = agent(tmp_path, max_cost_usd=limit, model="gpt-6.3-astra", reasoning_effort="persistent",
+                 pricing_per_token=None)
+    if not known:
+        a.account({"usage": {"input_tokens": 30, "output_tokens": 7}})
+        a.save_meta()
+    seen = summarizing(a)
+    failures = []
+    a.observer = lambda kind, data: failures.append(data["error"]) if kind == "compaction_failed" else None
+    if action == "manual":
+        assert not a.compact()
+        assert "cost limit" in failures[-1]
+    else:
+        status, message = a.run_turn(interactive=True)
+        assert status == "stopped_max_cost" and "max_cost_usd" in message
+        if not known:
+            assert "unknown" in message
+    assert not seen and transcript(a.h) == history()
+
+
+def test_unknown_summary_cost_blocks_the_main_request_and_survives_resume(tmp_path):
+    a, mod = agent(tmp_path, pricing_per_token=None, max_cost_usd=1)
+    seen = summarizing(a)
+    assert a.run_turn(interactive=True)[0] == "stopped_max_cost"
+    assert seen == [True] and a.meta["cost_known"] is False
+    resumed = mod.Agent(a.h)
+    assert resumed.start()
+    calls = summarizing(resumed)
+    assert resumed.run_turn()[0] == "stopped_max_cost" and not calls
+
+
+def test_unlimited_unknown_spend_and_budgeted_reported_prices_allow_requests(tmp_path):
+    a, _ = agent(tmp_path, pricing_per_token=None, max_cost_usd=1, compaction={"enabled": False})
+    a.account({"usage": {"cost_usd": 0.25}})
+    seen = summarizing(a)
+    assert a.run_turn(interactive=True)[0] == "replied"
+    assert not a.meta["cost_known"] and seen == [False]
+    a.cfg["max_cost_usd"] = None
+    assert a.run_turn(interactive=True)[0] == "replied" and seen == [False, False]

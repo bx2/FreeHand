@@ -1395,6 +1395,17 @@ class Agent:
         if self._req is not None:
             self.trace.response(self._req, ok, **fields)
 
+    def _cost_stop(self, extra: float = 0.0) -> str | None:
+        budget = self.cfg.get("max_cost_usd")
+        if budget is None:
+            return None
+        if not self.meta.get("cost_known", True):
+            return f"Cannot enforce max_cost_usd={budget}: the session cost is unknown"
+        spent = self.meta["cost_usd"]
+        if spent >= float(budget) or spent + extra > float(budget):
+            return f"max_cost_usd={budget} reached"
+        return None
+
     def _rates(self, inp: int) -> dict[str, Any]:
         model = str(self.cfg.get("model"))
         pr = self.cfg.get("pricing_per_token") or PRICING.get(base_model(model)) or cached_pricing(model) or {}
@@ -1501,9 +1512,8 @@ class Agent:
             for messages, previous, split in tasks:
                 if not messages and not previous:
                     continue
-                budget = original_cfg.get("max_cost_usd")
-                if budget and self.meta["cost_usd"] >= float(budget):
-                    raise ValueError("the session cost limit has been reached")
+                if stop := self._cost_stop():
+                    raise ValueError(f"session cost limit: {stop}")
                 content = _compaction.prompt(messages, self.provider, previous, split)
                 request.items = [self.provider.user([{"type": "input_text", "text": content}])]
                 cap = int(original_cfg.get("max_output_tokens") or 16384)
@@ -1675,7 +1685,7 @@ class Agent:
         # A refresh is only useful while its cost is less than the write it can save.
         cap = self.cfg.get("cache_keepalive_max")
         stop_at = self.meta["cost_usd"] + self._last_cache_tokens * (write - read)
-        budget = self.cfg.get("max_cost_usd")
+        read_cost = self._last_cache_tokens * read
         for _ in range(cap if isinstance(cap, int) else 200):
             due = max(0.0, self._cache_t0 + interval - time.monotonic())
             if not self._last_wire or due >= deadline - time.monotonic():
@@ -1684,8 +1694,7 @@ class Agent:
                 return p.wait(timeout=due)
             except subprocess.TimeoutExpired:
                 pass
-            after = self.meta["cost_usd"] + self._last_cache_tokens * read
-            if after >= stop_at or (budget and after > float(budget)):
+            if self.meta["cost_usd"] + read_cost >= stop_at or self._cost_stop(read_cost):
                 break
             if time.monotonic() - self._cache_t0 >= 300:  # already expired: refreshing would buy another write
                 break
@@ -1878,8 +1887,8 @@ class Agent:
                 return "error", "The persistent reasoning deadline expired."
             if m["turn"] - start_turn >= int(self.cfg.get("max_turns") or 10**9):
                 return "stopped_max_turns", f"max_turns={self.cfg.get('max_turns')} reached"
-            if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
-                return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
+            if stop := self._cost_stop():
+                return "stopped_max_cost", stop
             self._check_cancel()
             self.load_transcript_if_edited()
             # Older histories and offline edits may still refer to local files. Freeze them before the first send.
@@ -1895,8 +1904,8 @@ class Agent:
             m["turn"] += 1
             if not overflow_compacted:
                 self.compact_context()
-            if self.cfg.get("max_cost_usd") and m["cost_usd"] >= float(self.cfg["max_cost_usd"]):
-                return "stopped_max_cost", f"max_cost_usd={self.cfg.get('max_cost_usd')} reached"
+            if stop := self._cost_stop():
+                return "stopped_max_cost", stop
             if progress is not None:
                 note = progress.note()
                 if note:
