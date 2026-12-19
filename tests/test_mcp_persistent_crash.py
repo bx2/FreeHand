@@ -171,3 +171,92 @@ def test_unlink_socket_keeps_a_replacement_file_at_the_same_path(tmp_path):
     mcp._unlink_socket(path, mcp._socket_id(path))
     assert not path.exists()
 
+
+def test_a_busy_daemon_is_not_replaced_when_another_client_times_out(crashable_server, monkeypatch):
+    spec, sock = crashable_server
+    busy, release, started = threading.Event(), threading.Event(), threading.Event()
+    results = []
+
+    class BlockingServer:
+        transport = None
+
+        def __init__(self, *args):
+            self.calls = 0
+
+        def __enter__(self):
+            started.set()
+            return self
+
+        def __exit__(self, *args):
+            pass
+
+        def call(self, tool, arguments):
+            self.calls += 1
+            if tool == "hold":
+                busy.set()
+                release.wait(8)
+            return {"calls": self.calls}
+
+    def no_replacement(*args, **kwargs):
+        pytest.fail("a slow ping must not start another daemon")
+
+    monkeypatch.setattr(mcp, "Client", BlockingServer)
+    monkeypatch.setattr(mcp.subprocess, "Popen", no_replacement)
+    daemon = threading.Thread(target=mcp.serve_daemon, args=("crashy", spec, 1.0), daemon=True)
+    daemon.start()
+    assert started.wait(3)
+    first = mcp.open_client("crashy", spec, timeout=10)
+    worker = threading.Thread(target=lambda: results.append(first.call("hold", {})), daemon=True)
+    worker.start()
+    try:
+        assert busy.wait(3)
+        original = mcp._socket_id(sock)
+        with pytest.raises(mcp.McpError, match="no answer from the server in 0.1 seconds"):
+            with mcp.open_client("crashy", spec, timeout=0.1):
+                pytest.fail("the first call is still running")
+        assert original is not None and mcp._socket_id(sock) == original
+        release.set()
+        worker.join(3)
+        with mcp.open_client("crashy", spec, timeout=3) as second:
+            assert second.call("next", {}) == {"calls": 2}
+        assert results == [{"calls": 1}]
+    finally:
+        release.set()
+        worker.join(3)
+        _stop_daemon(sock)
+        daemon.join(3)
+    assert not daemon.is_alive()
+
+
+def test_a_refused_stale_socket_still_starts_a_server(crashable_server):
+    spec, sock = crashable_server
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stale:
+        stale.bind(str(sock))
+    with mcp.open_client("crashy", spec, timeout=5) as client:
+        _, count = _parse_pid_count(mcp.result_text(client.call("ping_pid", {})))
+        assert count == 1
+
+
+def test_a_late_daemon_start_cannot_displace_a_listening_server(crashable_server):
+    spec, sock = crashable_server
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listening:
+        listening.bind(str(sock))
+        listening.listen()
+        original = mcp._socket_id(sock)
+        try:
+            mcp.serve_daemon("crashy", spec, idle_s=0)
+            assert original is not None and mcp._socket_id(sock) == original
+        finally:
+            mcp._unlink_socket(sock, original)
+
+
+def test_a_non_socket_at_the_daemon_path_is_not_discarded(crashable_server):
+    spec, sock = crashable_server
+    sock.write_text("unrelated")
+    try:
+        with pytest.raises(mcp.McpError):
+            with mcp.open_client("crashy", spec, timeout=1):
+                pytest.fail("must not replace a regular file")
+        assert sock.read_text() == "unrelated"
+    finally:
+        sock.unlink(missing_ok=True)
