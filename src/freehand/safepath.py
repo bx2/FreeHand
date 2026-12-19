@@ -69,7 +69,7 @@ def write_bytes(root: Path, path: Path, data: bytes) -> None:
     except FileNotFoundError:
         info = None
     if info is not None and (_is_link(info) or not stat.S_ISREG(info.st_mode)):
-        remove(root, path)
+        path.unlink()
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)
     fd = os.open(path, flags, 0o666)
     with os.fdopen(fd, "wb") as f:

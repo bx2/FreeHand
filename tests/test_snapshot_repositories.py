@@ -213,3 +213,31 @@ def test_repository_marker_uses_the_filesystems_case_rules(workspace):
     with pytest.raises(SnapshotError, match="nested Git repository.*inner"):
         snaps.undo(require_end=True)
     assert contents(inner) == before and snaps.entries() == entries
+
+
+@pytest.mark.parametrize("operation", ["preview", "undo", "rewind", "selective", "restore"])
+@pytest.mark.parametrize("filename", ["later.txt", "settings.local"])
+def test_a_directory_in_place_of_a_deleted_file_blocks_the_whole_restore(workspace, operation, filename):
+    snaps, work = workspace, workspace.workdir
+    (work / ".gitignore").write_text("*.local\n")
+    note = work / "note"
+    note.write_text("original\n")
+    commit = snaps.checkpoint("remove note and edit a.txt")
+    note.unlink()
+    (work / "a.txt").write_text("changed\n")
+    finish(snaps, commit)
+    note.mkdir()
+    (note / filename).write_text("someone else's work\n")
+    before, entries = contents(work), snaps.entries()
+    with pytest.raises(SnapshotError, match="directory.*note"):
+        if operation == "preview":
+            snaps.preview_restore_to(commit)
+        elif operation == "undo":
+            snaps.undo(require_end=True, force=True)
+        elif operation == "rewind":
+            snaps.restore_to(commit, require_end=True, force=True)
+        elif operation == "selective":
+            snaps.restore_paths(commit, ["a.txt", "note"])
+        else:
+            snaps.restore(commit)
+    assert contents(work) == before and snaps.entries() == entries
