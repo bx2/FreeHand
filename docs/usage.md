@@ -71,6 +71,7 @@ input and a footer with the model, context use and cost.
 | Alt-↑, Alt-↓ (Ctrl-↑, Ctrl-↓) | go to your previous or next message in the conversation |
 | End | back to the newest, after scrolling |
 | Alt-P | switch model |
+| `Alt+.` / `Alt+,` | raise or lower reasoning effort one level between turns |
 | Ctrl-L | draw the screen again |
 | Alt+Enter, Ctrl-J | new line (Shift+Enter too, in terminals that tell it apart) |
 | Ctrl-G, Ctrl-X Ctrl-E | write the message in `$VISUAL` or `$EDITOR`; what is saved comes back to send |
@@ -83,6 +84,12 @@ input and a footer with the model, context use and cost.
 | Ctrl-D | quit; the conversation stays in the terminal's scrollback (while the model works, a second Ctrl-D) |
 | `?` | list the shortcuts |
 
+At the prompt, `Alt+.` and `Alt+,` step through the levels in `/effort` and save your choice without changing your
+draft. For models that offer `persistent`, it comes after `max`. In the `/effort` picker, the same keys move the
+selection. Press Enter to save or Esc to cancel.
+
+On macOS, if Option inserts `≥` or `≤`, set your terminal to use Option as Meta.
+
 Type `/` for commands and `@` for files (the model reads a file itself if it wants to). A long paste is shown
 collapsed. Start a line with `!` to run a command yourself and share its output with the model; `!!` runs it without
 sharing.
@@ -94,6 +101,7 @@ sharing.
 | `/resume` keys | Ctrl-A every folder's sessions, Ctrl-R rename, Ctrl-D delete (to `~/.freehand/trash`) |
 | `/init`, `/review` | ask the model to write an AGENTS.md for this repository, or to review the uncommitted changes |
 | `/context` | open the model's editable transcript in `$EDITOR` |
+| `/compact` | summarize older messages once, keeping the most recent messages intact |
 | `/skills` | the skills this folder's sessions are told about |
 | `/diff` | what the files changed since your last message (`/diff all`: the whole session; `/diff PATH` for one) |
 | `/undo` | restore the files to before one of your messages, one turn at a time |
@@ -138,11 +146,16 @@ description: Cut a release: bump the version, tag, build, publish.
 1. ...
 ```
 
-Freehand looks in `~/.freehand/skills/`, and in a folder you trust also in `.agents/skills/` and
-`.freehand/skills/` of the repository and of the current directory. The model is told each skill's name,
-description and path, and reads the file itself when a task matches; nothing of a skill is in the context until
-then. `freehand skills` (or `/skills`) lists what a session is told about. Without skills the first message is what
-it was. `/NAME` (a skill's name) asks the model to use that skill.
+Save a skill as `~/.agents/skills/release/SKILL.md` to share it across agents. Freehand also looks in
+`~/.freehand/skills/` (or `$FREEHAND_HOME/skills/` if set). The Freehand skill editor saves changes there.
+If both directories contain a skill with the same name, the Freehand copy takes precedence.
+
+In a trusted folder, Freehand also checks `.agents/skills/` and `.freehand/skills/` at the repository root
+and in the current directory. Project skills override personal skills with the same name.
+
+Type `/skills` to list available skills or run `freehand skills` to see their file paths too. Type `/release`
+to ask the model to use the example skill. By default, the model gets each skill's name, description, and
+path at the start of a session and reads the file when a task matches.
 
 ### Your own commands
 
@@ -346,7 +359,8 @@ is off when the working directory is your home directory.
 | `~/.freehand/auth.json` | credentials (mode 0600): the ChatGPT sign-in and saved API keys |
 | `~/.freehand/config.json` | your settings: every key is in [config.md](config.md) |
 | `~/.freehand/AGENTS.md` | your own instructions for every session |
-| `~/.freehand/skills/` | your skills |
+| `~/.agents/skills/` | skills you share across agents |
+| `~/.freehand/skills/` | your Freehand skills |
 | `~/.freehand/sessions/` | one directory per session: transcript, journal, call trace, its list of snapshots |
 | `~/.freehand/snapshots/` | one repository per folder worked in, holding the snapshots of all its sessions |
 | `~/.freehand/models.json` | cached model list and context windows |
@@ -393,6 +407,14 @@ When Freehand takes up a local attachment, the image is copied to `image-blobs/`
 keeps a short content reference. Each request sends the saved image, even if the original file later changes or
 is deleted. Add the path again to show a newer screenshot. If a local file cannot be used, a text note replaces
 only that attachment. Keep `image-blobs/` with the transcript when moving a session; forks copy it automatically.
+
+### Compact context on demand
+
+Between turns, use `/compact` in the terminal, browser or desktop app to summarize older messages now. This uses
+model tokens but does not start a new turn or change automatic compaction settings. It works even with automatic
+summaries off and ignores the start threshold. The session's `keep_recent_tokens` still applies. If there is no
+safe place to split the history, nothing is sent. On success, Freehand shows the before and estimated after counts
+and archives the original transcript in the session's `log/outputs/` folder. The visible conversation stays intact.
 
 ### Optional fixed-threshold context compaction
 

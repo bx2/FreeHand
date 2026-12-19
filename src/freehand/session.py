@@ -23,7 +23,7 @@ except ImportError:
 
 from freehand import modelmetadata
 from freehand.runtime import auth, imagefiles, providers
-from freehand.runtime.agent import DEFAULT_CONFIG, base_model
+from freehand.runtime.agent import DEFAULT_CONFIG, base_model, supports_persistent
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -261,12 +261,20 @@ def model_efforts(config: dict[str, Any], model: str | None = None) -> list[str]
     name = str(model if model is not None else config.get("model") or "")
     cached = modelmetadata.clean_efforts(models_cache().get("efforts"))
     found = modelmetadata.efforts([cached, modelmetadata.bundled_efforts()], config.get("api_base"), name)
-    return list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
+    efforts = list(modelmetadata.DEFAULT_EFFORTS) if found is None else found
+    if supports_persistent(config.get("provider"), name):
+        efforts.append("persistent")
+    return efforts
 
 
 def fit_effort(effort: Any, efforts: list[str]) -> Any:
     """The offered level nearest to *effort*, a higher one on a tie; thinking is never turned off in its place."""
-    if not efforts or effort in efforts:
+    if effort in efforts:
+        return effort
+    if effort == "persistent":
+        effort = DEFAULT_CONFIG["reasoning_effort"]
+    efforts = [e for e in efforts if e != "persistent"]
+    if not efforts:
         return effort
     levels = modelmetadata.LEVELS
     at = levels.index(effort) if effort in levels else levels.index(DEFAULT_CONFIG["reasoning_effort"])
@@ -1027,12 +1035,12 @@ def front_matter(text: str) -> dict[str, str]:
 
 def skill_dirs(cwd: Path, project: bool = True) -> list[Path]:
     """Where skills are looked for: the person's own, then (in a folder they trust) the repository's and cwd's."""
-    dirs = [auth.home() / "skills"]
+    dirs = [Path.home() / ".agents" / "skills", auth.home() / "skills"]
     if project:
         cwd = cwd.resolve()
-        for base in dict.fromkeys([git_root(cwd) or cwd, cwd]):
+        for base in (git_root(cwd) or cwd, cwd):
             dirs += [base / ".agents" / "skills", base / ".freehand" / "skills"]
-    return dirs
+    return list(dict.fromkeys(dirs))
 
 
 def skills(cwd: Path, project: bool = True) -> list[dict[str, str]]:

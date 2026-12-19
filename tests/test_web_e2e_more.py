@@ -799,3 +799,27 @@ def test_the_effort_buttons_are_those_the_picked_model_takes(tmp_path, page, mon
         assert not page.exceptions, f"JS exceptions: {page.exceptions}"
     finally:
         stop(httpd, srv)
+
+
+def test_compact_command_summarizes_once_without_another_turn(tmp_path, page):
+    session.save_setting("compaction", {"enabled": False, "keep_recent_tokens": 200})
+    srv = FakeResponses([[say("early answer")], [say("recent answer")], [say("checkpoint")]])
+    httpd, hub = serve(tmp_path, srv.url, page)
+    try:
+        send(page, "first request " * 100)
+        page.wait_for(f"{IDLE} && document.body.innerText.includes('early answer')")
+        send(page, "next request " * 100)
+        page.wait_for(f"{IDLE} && document.body.innerText.includes('recent answer')")
+        _type(page, "/compact")
+        page.wait_for("[...document.querySelectorAll('#popup .k')].some(k => k.textContent === '/compact')")
+        _press(page, "Enter", 13)
+        page.wait_for(f"{IDLE} && document.body.innerText.includes('Context compacted:')")
+        c = hub.controller(page.eval("view.session"))
+        assert len(c.asked()) == 2 and c.agent.meta["turn"] == 2
+        assert page.eval("view.state.context_tokens") == c.agent.context_est
+        assert page.eval("document.body.innerText.includes('early answer')")
+        assert not page.exceptions
+    finally:
+        stop(httpd, srv)
+    assert len(srv.requests) == 3 and not srv.requests[-1]["tools"]
+    assert "/compact" not in str(srv.requests)

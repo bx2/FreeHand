@@ -1358,3 +1358,35 @@ def test_identical_followups_deliver_with_their_own_ids_and_empty_the_queue(proj
     assert [e["queue_id"] for e in seen if e["type"] == "user"] == ids
     assert c.state()["queued_messages"] == []
     assert not c.queued and not c.deferred
+
+
+def test_manual_compaction_is_cancellable_and_returns_unsent_messages(tmp_path, client, monkeypatch):
+    session.save_setting("api_base", "http://127.0.0.1:1")
+    session.save_setting("compaction", {"enabled": True, "threshold_tokens": 220000, "keep_recent_tokens": 20})
+    session.set_trust(tmp_path, True)
+    sid = client.request("/api/sessions", {})[1]["id"]
+    at = f"/api/sessions/{sid}"
+    controller = client.hub.controller(sid)
+    a = controller.agent
+    a.items = [a.provider.user([{"type": "input_text", "text": text}]) for text in ("old" * 2000, "recent" * 50)]
+    a.save_transcript()
+    original = (a.h / "transcript.json").read_bytes()
+    started = threading.Event()
+
+    def wait_for_stop():
+        started.set()
+        a._sleep(15)
+        pytest.fail("compaction not cancelled")
+
+    monkeypatch.setattr(a, "call_model", wait_for_stop)
+    assert client.request(at + "/compact", {}) == (200, {"result": "started"})
+    assert started.wait(5) and controller.busy
+    assert client.request(at + "/compact", {})[0] == 409
+    assert client.request(at + "/message", {"text": "later"}) == (200, {"result": "queued"})
+    assert client.request(at + "/interrupt", {})[0] == 200
+    controller.worker.join(5)
+    assert not controller.worker.is_alive() and not controller.busy
+    assert any(e["type"] == "returned" and e["texts"] == ["later"] for e in controller.buffer)
+    assert any(e["type"] == "compaction" and "cancelled" in e["note"] for e in controller.buffer)
+    assert (a.h / "transcript.json").read_bytes() == original
+    assert not a.take_pending() and not a.notes and not controller.asked()

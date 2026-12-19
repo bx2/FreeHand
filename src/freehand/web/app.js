@@ -403,7 +403,10 @@ const effortName = (effort, offered) => (effort === "none" ? "Off"
 // and thinking is never turned off in place of a level.
 const LEVELS = ["none", "low", "medium", "high", "xhigh", "max"];
 function fitEffort(effort, offered) {
-  if (!offered?.length || offered.includes(effort)) return effort;
+  if (offered?.includes(effort)) return effort;
+  if (effort === "persistent") effort = "high";
+  offered = offered?.filter((e) => e !== "persistent");
+  if (!offered?.length) return effort;
   const at = LEVELS.includes(effort) ? LEVELS.indexOf(effort) : LEVELS.indexOf("high");
   const on = offered.filter((e) => e !== "none"), choices = on.length ? on : offered;
   const far = (e) => Math.abs(LEVELS.indexOf(e) - at);
@@ -1901,6 +1904,7 @@ function showEvent(ev) {
       endTool(addTool(ev.name, ev.args), ev);
       break;
     case "compaction_start":
+      if (ev.state) setState(ev.state);
       closeBlocks();
       add(el("div", "note", "Compacting context…"));
       break;
@@ -4514,6 +4518,11 @@ const COMMANDS = [
   ["/undo", "put the files back as they were before your last message", () => undo()],
   ["/rewind", "go back to before one of your messages", () => pickRewind()],
   ["/context", "look inside the model's context", () => showContext()],
+  ["/compact", "summarize older messages now and keep recent context (uses model tokens)", guard(async () => {
+    if (!view.session) { toast("no session yet"); return; }
+    if (atWork(view.state)) { toast("this waits until the model is done"); return; }
+    await api(at("compact"), {});
+  }, true)],
   ["/rename", "give this session a title",
    () => (view.session ? renameSession(view.session, view.state.title) : toast("there is no session yet"))],
   ["/export", "save this session as a web page",
