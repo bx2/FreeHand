@@ -71,7 +71,7 @@ input and a footer with the model, context use and cost.
 | Alt-↑, Alt-↓ (Ctrl-↑, Ctrl-↓) | go to your previous or next message in the conversation |
 | End | back to the newest, after scrolling |
 | Alt-P | switch model |
-| `Alt+.` / `Alt+,` | raise or lower reasoning effort one level between turns |
+| `Alt+<` / `Alt+>` | lower or raise reasoning effort one level between turns |
 | Ctrl-L | draw the screen again |
 | Alt+Enter, Ctrl-J | new line (Shift+Enter too, in terminals that tell it apart) |
 | Ctrl-G, Ctrl-X Ctrl-E | write the message in `$VISUAL` or `$EDITOR`; what is saved comes back to send |
@@ -84,11 +84,11 @@ input and a footer with the model, context use and cost.
 | Ctrl-D | quit; the conversation stays in the terminal's scrollback (while the model works, a second Ctrl-D) |
 | `?` | list the shortcuts |
 
-At the prompt, `Alt+.` and `Alt+,` step through the levels in `/effort` and save your choice without changing your
-draft. For models that offer `persistent`, it comes after `max`. In the `/effort` picker, the same keys move the
-selection. Press Enter to save or Esc to cancel.
+At the prompt, press `Alt+<` to lower reasoning effort or `Alt+>` to raise it. On a US keyboard, use `Alt+Shift+,`
+and `Alt+Shift+.`. On macOS, if these shortcuts insert characters, set your terminal to use Option as Meta.
 
-On macOS, if Option inserts `≥` or `≤`, set your terminal to use Option as Meta.
+Freehand saves your choice without changing your draft. For models that offer `persistent`, it comes after `max`.
+In the `/effort` picker, the same keys move the selection. Press Enter to save or Esc to cancel.
 
 Type `/` for commands and `@` for files (the model reads a file itself if it wants to). A long paste is shown
 collapsed. Start a line with `!` to run a command yourself and share its output with the model; `!!` runs it without

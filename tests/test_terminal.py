@@ -285,7 +285,7 @@ def test_the_command_menu_and_the_shortcuts_fit_a_narrow_terminal():
         keys = plain(area._help()).split("\n")
         assert all(get_cwidth(line) <= columns for line in keys)
         assert len(keys) == {60: 10, 80: 10, 120: 7}[columns]                        # two columns, then three
-        assert all(key in "\n".join(keys) for key in ("alt+,", "alt+."))
+        assert all(key in "\n".join(keys) for key in ("alt+<", "alt+>"))
         assert sum(line.count(key) for line in keys for key, _ in tui.SHORTCUTS[:3]) >= 3
     selected = [st for st, t in area._menu() if t.startswith("/diff")]
     assert selected == ["class:suggest.selected"]
@@ -298,8 +298,11 @@ def test_effort_keys_keep_the_draft_and_cursor_and_save_like_the_picker(tmp_path
     with create_pipe_input() as inp:
         app = ui.Interactive(directory, tmp_path, overrides=overrides, pt_input=inp, pt_output=DummyOutput())
         prompt = app.make_prompt()
-        for keys, expected in (("\x1b.\x1b.", "persistent"), ("\x1b,", "max"),
-                               ("\x1b[27;3;44~", "xhigh"), ("\x1b[46;3u", "max")):
+        for keys, expected in (("\x1b>\x1b>", "persistent"), ("\x1b<", "max"),
+                               ("\x1b[44;4u", "xhigh"), ("\x1b[46;4u", "max"),
+                               ("\x1b[44:60;4u", "xhigh"), ("\x1b[46:62;4u", "max"),
+                               ("\x1b[27;4;44~", "xhigh"), ("\x1b[27;4;62~", "max"),
+                               ("\x1b[27;3;60~", "xhigh"), ("\x1b[62;3u", "max")):
             inp.send_text("ac\x1b[D" + keys + "b\r")
             assert prompt.read() == "abc"
             assert app.agent.cfg["reasoning_effort"] == app.overrides["reasoning_effort"] == expected
@@ -307,12 +310,24 @@ def test_effort_keys_keep_the_draft_and_cursor_and_save_like_the_picker(tmp_path
             assert session.new_config(tmp_path, interactive=True)["reasoning_effort"] == expected
 
 
+def test_unshifted_alt_comma_and_period_no_longer_change_effort(tmp_path):
+    cfg = {"model": "gpt-6.3-astra", "reasoning_effort": "high"}
+    with create_pipe_input() as inp:
+        app = ui.Interactive(session.create(tmp_path, interactive=True, overrides=cfg), tmp_path,
+                             pt_input=inp, pt_output=DummyOutput())
+        prompt = app.make_prompt()
+        for keys in ("\x1b,", "\x1b.", "\x1b[44;3u", "\x1b[27;3;46~"):
+            inp.send_text(keys + "\r")
+            prompt.read()
+            assert app.agent.cfg["reasoning_effort"] == "high"
+
+
 def test_effort_keys_in_the_picker_move_the_selection_until_enter(tmp_path):
     cfg = {"model": "gpt-6.3-astra", "reasoning_effort": "max"}
     with create_pipe_input() as inp:
         app = ui.Interactive(session.create(tmp_path, interactive=True, overrides=cfg), tmp_path,
                              pt_input=inp, pt_output=DummyOutput())
-        for keys, expected in (("\x1b.\r", "persistent"), ("\x1b,\x1b", "persistent"), ("\x1b,\r", "max")):
+        for keys, expected in (("\x1b>\r", "persistent"), ("\x1b<\x1b", "persistent"), ("\x1b<\r", "max")):
             inp.send_text(keys)
             app.command("/effort")
             assert app.agent.cfg["reasoning_effort"] == expected
@@ -324,17 +339,17 @@ def test_effort_keys_follow_the_model_and_leave_a_running_turn_alone(tmp_path):
         app = ui.Interactive(session.create(tmp_path, interactive=True, overrides=cfg), tmp_path,
                              pt_input=inp, pt_output=DummyOutput())
         prompt = app.make_prompt()
-        for keys, expected in (("\x1b,\x1b,", "low"), ("\x1b.", "high"), ("\x1b.\x1b.", "max")):
-            inp.send_text(keys + ",.\r")
-            assert prompt.read() == ",."
+        for keys, expected in (("\x1b<\x1b<", "low"), ("\x1b>", "high"), ("\x1b>\x1b>", "max")):
+            inp.send_text(keys + "<>.,\r")
+            assert prompt.read() == "<>.,"
             assert app.agent.cfg["reasoning_effort"] == expected
         app.busy = True
-        inp.send_text("\x1b,draft\r")
+        inp.send_text("\x1b<draft\r")
         assert prompt.read() == "draft" and not app.stopping
         assert app.agent.cfg["reasoning_effort"] == "max"
         app.busy = False
         app.agent.cfg["model"] = "kimi-k2.7-code"
-        inp.send_text("\x1b,draft\r")
+        inp.send_text("\x1b<draft\r")
         assert prompt.read() == "draft" and "cannot be set" in prompt.flash_text
         assert app.agent.cfg["reasoning_effort"] == "max"
     assert "reasoning_effort" not in session.read_settings()       # this is not the active connection
@@ -660,7 +675,7 @@ def test_every_command_is_in_a_help_group_and_in_the_usage_document(tmp_path):
         assert lines.index("  Setup") < servers < lines.index("  Keys")
         keys = lines[lines.index("  Keys") + 1:]
         assert len(keys) == {60: 11, 120: 8}[width]                                   # compact: in columns
-        assert all(key in "\n".join(keys) for key in ("esc esc", "alt+,", "alt+."))
+        assert all(key in "\n".join(keys) for key in ("esc esc", "alt+<", "alt+>"))
 
 
 def test_status_names_the_credentials_and_counts_mcp_servers_and_skills(tmp_path, isolated_home, monkeypatch):
