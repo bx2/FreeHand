@@ -394,22 +394,24 @@ def cmd_models(args: argparse.Namespace) -> int:
     prov = providers.get(name)
     mine = (settings.get("provider") or providers.RESPONSES) == name     # api_base and the key variable are its own
     base = str((gw or {}).get("api_base") or (mine and settings.get("api_base")) or prov.api_base)
-    env = str(providers.key_env({"api_base": base, "api_key_env": (gw or {}).get("api_key_env")
-                                 or (mine and settings.get("api_key_env"))}, prov) or "")
+    cfg = {"provider": name, "api_base": base, "gateway": gw,
+           "auth": "api_key" if gw else settings.get("auth") if mine else "auto",
+           "api_key_env": gw.get("api_key_env") if gw else settings.get("api_key_env") if mine else None}
+    env = providers.key_env(cfg, prov)
     if not base:
         print('This provider has no address of its own: set "api_base" in config.json.', file=sys.stderr)
         return 1
     try:
-        if name == providers.RESPONSES and not gw and auth.Store().has_login():
+        if session.plan_discovery(cfg):
             # Not shortened: the server rotates the refresh token before it answers, so a refresh cut off at 5 s
             # leaves a retired token behind and the next refresh signs the person out.
             token = auth.Store().access_token()
             models = auth.list_models(token, base)
             session.refresh_models(token, base, timeout=5)
         else:
-            key = providers.api_key(env)
+            key = providers.api_key(env) if (cfg["auth"] or "auto") in ("api_key", "auto") else None
             if not key and base.rstrip("/") == prov.api_base.rstrip("/"):
-                print(session.credentials_problem({"provider": name}) or f"Set {env}.", file=sys.stderr)
+                print(session.credentials_problem(cfg) or f"Set {env}.", file=sys.stderr)
                 return 1
             if name == providers.ANTHROPIC:
                 models = [{"slug": m["slug"], "name": m.get("display_name") or m["slug"]}

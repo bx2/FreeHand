@@ -181,3 +181,78 @@ def test_cli_times_out_without_retrying_a_silent_service(client, model_service, 
     assert 4 <= time.monotonic() - start < 10
     assert result.returncode == 1 and not result.stdout
     assert result.stderr.strip() == "Connection check timed out. Try again later."
+
+
+@pytest.mark.parametrize("mode,named,use_key", [("auto", False, False), ("auto", True, True),
+                                                ("none", True, False), ("api_key", True, True),
+                                                ("chatgpt", False, False)])
+def test_cli_custom_responses_address_never_borrows_a_plan(monkeypatch, mode, named, use_key):
+    base = "https://custom.example.invalid/v1"
+    cfg = {"provider": "openai-responses", "api_base": base, "auth": mode}
+    if named:
+        cfg["api_key_env"] = "CUSTOM_SERVICE_KEY"
+    session.write_settings(cfg)
+    custom = object()
+    monkeypatch.setattr(cli.providers, "api_key", lambda name: custom if name == "CUSTOM_SERVICE_KEY" else None)
+    monkeypatch.setattr(auth.Store, "has_login", lambda self: True)
+    monkeypatch.setattr(auth.Store, "access_token", lambda self: pytest.fail("unexpected sign-in"))
+    seen = []
+    monkeypatch.setattr(auth, "list_models", lambda token, address: seen.append((token, address)) or [])
+    assert cli.cmd_models(argparse.Namespace(provider=None, sync=False)) == 0
+    assert seen == [(custom if use_key else None, base)]
+
+
+def test_cli_uses_named_key_even_with_an_openai_signin(monkeypatch):
+    session.write_settings({"provider": "openai-responses", "api_key_env": "TEAM_KEY"})
+    team = object()
+    monkeypatch.setattr(cli.providers, "api_key", lambda name: team if name == "TEAM_KEY" else None)
+    monkeypatch.setattr(auth.Store, "has_login", lambda self: True)
+    monkeypatch.setattr(auth.Store, "access_token", lambda self: pytest.fail("unexpected sign-in"))
+    seen = []
+    monkeypatch.setattr(auth, "list_models", lambda token, address: seen.append(token) or [])
+    assert cli.cmd_models(argparse.Namespace(provider=None, sync=False)) == 0
+    assert seen == [team]
+
+
+def refresh_in_place(monkeypatch, cfg):
+    terminal = object.__new__(ui.Interactive)
+    terminal.agent = SimpleNamespace(cfg=cfg)
+    changes = []
+    terminal.set_session_config = lambda *a: changes.append(a)
+    monkeypatch.setattr(session, "models_stale", lambda: True)
+    monkeypatch.setattr(auth.Store, "has_login", lambda self: True)
+    monkeypatch.setattr(ui.threading, "Thread", lambda target, **kw: SimpleNamespace(start=target))
+    terminal.refresh_models_later()
+    return changes
+
+
+@pytest.mark.parametrize("overrides", [{"api_base": "https://custom.example.invalid/v1"},
+                                       {"api_base": "https://custom.example.invalid/v1", "auth": "chatgpt"},
+                                       {"provider": "openai-chat"}, {"provider": "anthropic"},
+                                       {"auth": "api_key"}, {"auth": "none"},
+                                       {"gateway": {"api_base": "https://gateway.example.invalid/v1"}}])
+def test_background_model_metadata_only_uses_the_plan_at_its_own_address(monkeypatch, overrides):
+    cfg = {"api_base": "https://api.openai.com/v1", "model": "model", "provider": "openai-responses", **overrides}
+    monkeypatch.setattr(auth.Store, "access_token", lambda self: pytest.fail("unexpected sign-in"))
+    monkeypatch.setattr(session, "refresh_models", lambda *a: pytest.fail("unexpected metadata request"))
+    assert not refresh_in_place(monkeypatch, cfg)
+
+
+@pytest.mark.parametrize("switch", [True, False])
+def test_metadata_refresh_keeps_the_checked_endpoint_and_model(monkeypatch, switch):
+    base = "https://api.openai.com/v1/"
+    cfg = {"api_base": base, "model": "model", "provider": "openai-responses"}
+    identity = object()
+    seen = []
+
+    def sign_in(self):
+        if switch:
+            cfg.update(api_base="https://custom.example.invalid/v1", model="other")
+        return identity
+
+    monkeypatch.setattr(auth.Store, "access_token", sign_in)
+    monkeypatch.setattr(session, "refresh_models", lambda token, url: seen.append((token, url)))
+    monkeypatch.setattr(session, "context_window", lambda model: 2048)
+    changes = refresh_in_place(monkeypatch, cfg)
+    assert seen == [(identity, base)]
+    assert changes == ([] if switch else [("context_window", 2048)])

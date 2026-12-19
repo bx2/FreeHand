@@ -23,7 +23,7 @@ except ImportError:
 
 from freehand import modelmetadata
 from freehand.runtime import auth, imagefiles, providers
-from freehand.runtime.agent import DEFAULT_CONFIG, base_model, supports_persistent
+from freehand.runtime.agent import DEFAULT_CONFIG, base_model, plan_signs, supports_persistent
 
 PROMPT = Path(__file__).resolve().parent / "prompt.md"
 DEFAULT_MODEL = "gpt-6.1-sol"
@@ -436,6 +436,12 @@ def models_cache() -> dict[str, Any]:
         return data if isinstance(data, dict) else {}
     except (FileNotFoundError, ValueError):
         return {}
+
+
+def plan_discovery(cfg: dict[str, Any]) -> bool:
+    official = providers.get(providers.RESPONSES).api_base
+    return (not cfg.get("gateway") and str(cfg.get("api_base") or "").rstrip("/") == official
+            and plan_signs(cfg))
 
 
 def refresh_models(token: str, api_base: str, provider: str = providers.RESPONSES,

@@ -1651,12 +1651,15 @@ class Interactive:
                              + (f" · {share:.0%} context" if share else "") + (f" · {tail}" if tail else ""))
 
     def refresh_models_later(self) -> None:
+        agent = self.agent
+        cfg = dict(agent.cfg)
+
         def work() -> None:
             try:
-                if session.models_stale() and auth.Store().has_login():
-                    session.refresh_models(auth.Store().access_token(), self.agent.cfg["api_base"])
-                    window = session.context_window(str(self.agent.cfg["model"]))
-                    if window and window != self.agent.cfg.get("context_window"):
+                if session.models_stale() and session.plan_discovery(cfg):
+                    session.refresh_models(auth.Store().access_token(), cfg["api_base"])
+                    window = session.context_window(str(cfg["model"]))
+                    if window and window != cfg.get("context_window") and self.agent is agent and agent.cfg == cfg:
                         self.set_session_config("context_window", window)
             except Exception:  # noqa: BLE001  (offline or signed out: the built-in table stays in use)
                 pass
@@ -3132,6 +3135,7 @@ def models_scope(cfg: dict[str, Any]) -> str:
 def list_models(cfg: dict[str, Any]) -> list[str]:
     """The models a session with this config can switch to, fetched now (and kept for models_now). Raises
     LookupError (with what to do) without a key."""
+    cfg = dict(cfg)
     got = _fetch_models(cfg)
     with _models_lock:
         _models_seen[models_key(cfg)] = (time.time(), list(got))
@@ -3207,8 +3211,7 @@ def _fetch_models(cfg: dict[str, Any]) -> list[str]:
     if cfg.get("auth") == "google":                  # Vertex AI lists no models for its Chat or Claude routes
         raise connections.DiscoveryGuidance(auth.google_problem() or "Vertex AI does not list its models here; enter "
                                             "a model ID, like google/gemini-4-neon or claude-opus-5-5.")
-    official = str(cfg.get("api_base") or "").rstrip("/") == providers.get(providers.RESPONSES).api_base
-    if provider == "openai-responses" and official and plan_signs(cfg):
+    if session.plan_discovery(cfg):
         # Not shortened: the server rotates the refresh token before it answers, so a refresh cut off at 5 s leaves a
         # retired token behind and the next refresh signs the person out.
         token = auth.Store().access_token()
