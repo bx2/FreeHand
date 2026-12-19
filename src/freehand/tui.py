@@ -51,7 +51,7 @@ Fragments = list[tuple[str, str]]
 SHORTCUTS = [("/", "commands"), ("@", "mention a file"), ("!", "shell command"),
              ("enter", "send"), ("alt+enter", "new line"), ("↑ ↓", "history"), ("ctrl+r", "search history"),
              ("ctrl+g", "edit in $EDITOR"), ("alt+p", "switch model"),
-             ("alt+.", "raise effort"), ("alt+,", "lower effort"),
+             ("alt+>", "raise effort"), ("alt+<", "lower effort"),
              ("esc", "stop the model"), ("esc esc", "rewind, or clear"), ("ctrl+o", "command output"),
              ("ctrl+v", "paste an image"), ("pgup pgdn", "scroll"), ("ctrl+f", "search"),
              ("alt+↑ ↓", "your messages"), ("ctrl+l", "redraw"), ("ctrl+d", "quit")]
@@ -61,9 +61,11 @@ OSC = re.compile(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 # new line. prompt_toolkit reads the xterm ones as a plain Enter, which sent a half-written message.
 for _mod in "235":
     ANSI_SEQUENCES[f"\x1b[13;{_mod}u"] = ANSI_SEQUENCES[f"\x1b[27;{_mod};13~"] = Keys.ControlJ
-# Some terminals encode Alt with CSI u or modifyOtherKeys instead of prefixing the key with Esc.
-for _key in ",.":
-    ANSI_SEQUENCES[f"\x1b[{ord(_key)};3u"] = ANSI_SEQUENCES[f"\x1b[27;3;{ord(_key)}~"] = (Keys.Escape, _key)
+# CSI u and modifyOtherKeys can report Alt+< as Alt+Shift+comma. Kitty can include both key codes.
+for _base, _key in ((",", "<"), (".", ">")):
+    for _code, _mod in ((ord(_key), 3), (ord(_key), 4), (ord(_base), 4)):
+        ANSI_SEQUENCES[f"\x1b[{_code};{_mod}u"] = ANSI_SEQUENCES[f"\x1b[27;{_mod};{_code}~"] = (Keys.Escape, _key)
+    ANSI_SEQUENCES[f"\x1b[{ord(_base)}:{ord(_key)};4u"] = (Keys.Escape, _key)
 BAR_MIN = 8                                           # cells: a context bar shorter than this is a percentage instead
 SPIN = "◜◠◝◞◡◟"                                       # a pen going round, for something being waited for
 REWIND = "\x00rewind"                                 # what read() returns for Esc Esc on an empty input
@@ -1139,10 +1141,10 @@ class InputArea:
                 self.left = self.buffer.text
                 self.app.exit(result=MODEL)
 
-        @kb.add("escape", ".", filter=typing)
-        @kb.add("escape", ",", filter=typing)
+        @kb.add("escape", ">", filter=typing)
+        @kb.add("escape", "<", filter=typing)
         def _(event: Any) -> None:
-            step = 1 if event.key_sequence[-1].key == "." else -1
+            step = 1 if event.key_sequence[-1].key == ">" else -1
             self.flash(self.host.step_effort(step), 2.0)
 
         @kb.add("c-c")

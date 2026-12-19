@@ -2512,7 +2512,7 @@ class Interactive:
                 pick = self.select("Reasoning effort", [(effort_label(e, offered), "current" if e == current else "")
                                                         for e in offered],
                                    initial=offered.index(current) if current in offered else 0, filterable=False,
-                                   alt_moves=(",", "."), keys="alt+, lower · alt+. raise")
+                                   alt_moves=("<", ">"), keys="alt+< lower · alt+> raise")
                 arg = offered[pick] if pick is not None else ""
             if arg in offered:
                 self.set_config("reasoning_effort", arg)
