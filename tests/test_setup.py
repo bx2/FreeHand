@@ -324,3 +324,25 @@ def test_signing_in_over_ssh_says_how_the_browser_gets_back_and_opens_none(monke
     monkeypatch.delenv("SSH_CONNECTION")
     monkeypatch.delenv("SSH_TTY", raising=False)
     assert cli.remote_sign_in() is None or "container" in cli.remote_sign_in()
+
+
+@pytest.mark.parametrize("selection", [["--resume", "ID", "--fork"], ["-c", "--fork-session"], ["--resume", "--fork"]])
+def test_headless_fork_continues_in_a_new_session_only(tmp_path, monkeypatch, capsys, selection):
+    srv = FakeResponses([[say("original reply")], [say("branch reply")]])
+    try:
+        session.save_setting("api_base", srv.url)
+        monkeypatch.chdir(tmp_path)
+        assert cli.main(["-p", "original prompt", "--json"]) == 0
+        source = session.find(json.loads(capsys.readouterr().out.splitlines()[0])["id"])
+        before = {p: p.read_bytes() for p in source.rglob("*") if p.is_file()}
+        flags = [source.name if option == "ID" else option for option in selection]
+        assert cli.main([*flags, "-p", "new prompt", "--model", "other-model", "--json"]) == 0
+        events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    finally:
+        srv.close()
+    branch = session.find(events[0]["id"])
+    assert branch and branch != source and events[0]["resumed"]
+    assert events[-1]["summary"] == "branch reply" and srv.requests[-1]["model"] == "other-model"
+    assert "original reply" in json.dumps(srv.requests[-1]["input"])
+    assert "new prompt" in (branch / "transcript.json").read_text()
+    assert {p: p.read_bytes() for p in source.rglob("*") if p.is_file()} == before

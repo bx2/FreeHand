@@ -90,14 +90,23 @@ def _known_calls(d: Path) -> dict[str, Any]:
 def timeline(d: Path, events: Iterable[dict[str, Any]] | None = None, first: int = 0) -> Iterator[dict[str, Any]]:
     """Entries: user, shared, assistant, reasoning, bash, apply_patch, view_image, finish, edit, interrupt, refusal,
     changes, step, turn_end. A rewind (Esc Esc) takes back everything from the message it went back before."""
+    yield from visible_events(_timeline(d, journal(d) if events is None else events), first)
+
+
+def visible_events(events: Iterable[dict[str, Any]], first: int = 0) -> Iterator[dict[str, Any]]:
     out: list[dict[str, Any]] = []
-    for e in _timeline(d, journal(d) if events is None else events):
-        if e["kind"] != "rewind":
-            out.append(e)
+    starts: list[int] = []
+    for event in events:
+        kind = event.get("kind")
+        if kind == "rewind":
+            n = max(0, int(event.get("users") or 0) - first)
+            if n < len(starts):
+                del out[starts[n]:]
+                del starts[n:]
             continue
-        starts = [i for i, x in enumerate(out) if x["kind"] == "user" and not x.get("queued")]
-        n = max(0, int(e.get("users") or 0) - first)
-        del out[starts[n] if n < len(starts) else len(out):]
+        if kind == "user" and not event.get("queued") and not event.get("context_only"):
+            starts.append(len(out))
+        out.append(event)
     yield from out
 
 
@@ -105,6 +114,7 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
     pending: dict[str, Any] | None = None
     # Only old, clipped entries need a (potentially large) transcript to recover the missing text.
     known = None
+    next_image = 1
     for ev in events:
         kind = ev.get("kind")
         if kind in ("user", "interrupt", "assistant", "rewind") and pending:   # a tool call that never got a result
@@ -116,8 +126,10 @@ def _timeline(d: Path, events: Iterable[dict[str, Any]]) -> Iterator[dict[str, A
             if ev.get("context_only"):
                 yield {"kind": "shared", "text": text}
             else:
+                count = max(0, int(ev.get("images") or 0))
                 yield {"kind": "user", "text": user_text(text), "queued": bool(ev.get("queued")),
-                       "images": int(ev.get("images") or 0), "ts": ev.get("ts")}
+                       "images": count, "first_image": next_image, "ts": ev.get("ts")}
+                next_image += count
         elif kind == "assistant":
             text = str(ev.get("text", ""))
             if len(text) == OLD_TEXT_CUT and known is None:
@@ -288,7 +300,7 @@ def export_html(d: Path) -> str:
     except (OSError, ValueError):
         cfg = {}
     title = s.get("title") or d.name
-    images = iter(stored_images(d))
+    images = {int(p.stem): p for p in stored_images(d) if p.stem.isdecimal()}
     cwd = Path(str(s.get("cwd") or "/"))
 
     def rel(path: str) -> str:
@@ -299,7 +311,8 @@ def export_html(d: Path) -> str:
     for e in timeline(d):
         k = e["kind"]
         if k == "user":
-            pics = "".join(_img(p) for p in [next(images, None) for _ in range(e["images"])] if p)
+            start = e["first_image"]
+            pics = "".join(_img(images[i]) for i in range(start, start + e["images"]) if i in images)
             label = "You" + (" · sent while the model worked" if e.get("queued") else "")
             out.append(f'<div class="entry"><div class="label">{label}</div><div class="you">{html.escape(e["text"])}'
                        f'</div>{pics}</div>')
