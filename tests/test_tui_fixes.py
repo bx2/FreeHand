@@ -705,6 +705,35 @@ def test_search_marks_the_matches_and_moves_between_them():
     assert area.finding is None and log.query == ""
 
 
+def test_message_navigation_leaves_the_screen_free_while_waiting_for_output():
+    r, log, logc = screen(height=10)
+    r.user("first")
+    for i in range(15):
+        r.c.print(f"answer {i}")
+    log.view(10)
+    reading = threading.Event()
+    moved = []
+
+    def marks():
+        reading.set()
+        return logc.marks()
+
+    log.marks = marks
+    navigation = threading.Thread(target=lambda: moved.append(log.to_mark(-1)), daemon=True)
+    with logc.lock:
+        navigation.start()
+        assert reading.wait(3)
+        available = log.lock.acquire(timeout=1)
+        if available:
+            log.lock.release()
+            r.c.print("streamed while navigating")
+    navigation.join(3)
+    assert available and not navigation.is_alive() and moved == [True]
+    log.view(10)
+    assert log.plain(log.top).strip() == "› first"
+    assert "streamed while navigating" in log.lines
+
+
 def test_alt_up_and_down_move_between_your_messages_and_end_goes_to_the_newest():
     r, log, _ = screen(height=10)
     for i in range(4):

@@ -316,11 +316,12 @@ class ScreenLog:
     def to_mark(self, step: int) -> bool:
         """Scroll to the start of your message before (*step* -1) or after (+1) the one at the top of the pane; past
         the last one, to the newest output. False when there is none that way."""
+        marks = sorted(self.marks())
         with self.lock:
-            marks, top = sorted(self.marks()), self.top           # the pane's first line, as last drawn
+            top, offset = self.top, self.offset
         ahead = [m for m in marks if m < top] if step < 0 else [m for m in marks if m > top]
         if not ahead:
-            if step > 0 and self.offset:
+            if step > 0 and offset:
                 self.bottom()
                 return True
             return False
