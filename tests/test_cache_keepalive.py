@@ -233,3 +233,26 @@ def test_user_can_disable_keepalives_for_new_sessions(tmp_path, monkeypatch):
     (tmp_path / "config.json").write_text(json.dumps(settings))
     config = session.new_config(tmp_path, interactive=True)
     assert config["cache_keepalive_s"] == 0 and config["cache_keepalive_max"] == 3
+
+
+@pytest.mark.parametrize("budget,known", [(0, True), (1, False)])
+def test_keepalive_respects_zero_budget_and_prior_unpriced_calls(tmp_path, monkeypatch, budget, known):
+    from subprocess import TimeoutExpired
+
+    h = claude(tmp_path, "http://127.0.0.1:1", monkeypatch, max_cost_usd=budget)
+    a = load_runtime(h).Agent(h)
+    a.start()
+    a.meta["cost_known"] = known
+    a._last_wire, a._last_cache_tokens, a._cache_t0 = {"model": "fixture"}, 1000, time.monotonic() - 1
+    a._refresh_cache = lambda *args: pytest.fail("unexpected cache refresh")
+
+    class Command:
+        def wait(self, timeout):
+            if timeout < 1:
+                raise TimeoutExpired("stand-in", timeout)
+            return 0
+
+        def poll(self):
+            return None
+
+    assert a._wait_command(Command(), 15) == 0
